@@ -9,6 +9,7 @@ eval_output_*/
 results/
 ladder_output/
 graphs/
+out/
 
 # Training data (large, generated)
 records.jsonl
@@ -34,6 +35,7 @@ __pycache__/
 
 # macOS
 .DS_Store
+.obsidian/
 
 # Debug / scratch scripts
 debug.py

@@ -286,10 +286,13 @@ def encode_video(
 #   2. In-loop quality metrics — a decoder is inserted after each encoder lane,
 #      its frames compared against the pre-encode reference, producing VMAF /
 #      PSNR / SSIM scores per lane in real time without a separate pass.
+#      Upstream FFmpeg implements this in the CLI as "loopback decoders"
+#      (FFmpeg 7.0+): each encoded output stream is decoded back into a later
+#      filtergraph via -dec <output_idx>:<stream_idx> and referenced as [dec:N].
 #
 # encode_multilane() implements (1): one decode pass → N parallel encoders.
 # encode_multilane_with_vmaf() implements (1)+(2): one decode pass → N
-# parallel encoders → N inline decoders → N VMAF measurements.
+# parallel encoders → N loopback decoders → N VMAF measurements.
 #
 # Both functions accept the same EvalConfig as encode_video() and reuse all
 # existing helper functions for quality flags, presets, pixel formats, and
@@ -305,15 +308,17 @@ def encode_video(
 #
 # With in-loop VMAF (encode_multilane_with_vmaf):
 #
-#   Input → split=4 ─┬─ scale → encoder_0 ─┬─ output_0.mp4
-#           split=4  │                       └─ decode → [dist_0][ref_0] → libvmaf → vmaf_0.json
-#                    ├─ scale → encoder_1 ─┬─ output_1.mp4
-#                    │                     └─ decode → [dist_1][ref_1] → libvmaf → vmaf_1.json
-#                    ...
+#   Input → split=8 ─┬─ scale → encoder_0 → output_0.mp4 → loopback decoder [dec:0]
+#                    │                                            ↓
+#                    │        ref_0 ───────────────────→ [dist_0][ref_0] → libvmaf → vmaf_0.json
+#                    ├─ scale → encoder_1 → output_1.mp4 → loopback decoder [dec:1]
+#                    │                                            ↓
+#                    │        ref_1 ───────────────────→ [dist_1][ref_1] → libvmaf → vmaf_1.json
+#                    └─ ...
 #
-# IMPORTANT: In-loop VMAF requires FFmpeg 7.0+ for the enc/dec filter
-# capability.  The function checks for this and falls back to encode_multilane()
-# + sequential VMAF if the FFmpeg version is < 7.0.
+# IMPORTANT: In-loop VMAF requires FFmpeg 7.0+ for CLI loopback decoders
+# (-dec / [dec:N]).  The function checks the version and falls back to
+# encode_multilane() + sequential VMAF on older builds.
 # ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -362,22 +367,6 @@ def _ffmpeg_version_tuple(ffmpeg_path: str) -> tuple:
     except Exception:
         pass
     return (0, 0)
-
-
-def _ffmpeg_has_enc_filter(ffmpeg_path: str) -> bool:
-    """Return True if the FFmpeg build provides the 'enc' filter needed for in-loop VMAF."""
-    try:
-        r = subprocess.run(
-            [ffmpeg_path, "-hide_banner", "-filters"],
-            capture_output=True, text=True, timeout=10,
-        )
-        for line in r.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == "enc":
-                return True
-    except Exception:
-        pass
-    return False
 
 
 def _build_normalise_chain() -> str:
@@ -511,22 +500,22 @@ def encode_multilane_with_vmaf(
     """
     Encode multiple CRF/bitrate variants with in-loop VMAF measurement.
 
-    Implements the Meta in-loop quality metric architecture: a decoder is
-    inserted after each encoder, its frames compared against the pre-encode
-    reference frames, producing VMAF (and optionally PSNR/SSIM) scores per
-    lane without a separate measurement pass.
+    Implements the Meta in-loop quality metric architecture using FFmpeg CLI
+    loopback decoders (-dec): each encoded lane output is decoded back into a
+    second filtergraph and compared against the pre-encode reference frames,
+    producing VMAF (and optionally PSNR/SSIM) scores per lane without a
+    separate measurement pass.
 
-    Requires FFmpeg 7.0+ for in-loop decode support.  Falls back to
+    Requires FFmpeg 7.0+ for loopback decoders.  Falls back to
     encode_multilane() + sequential run_ffmpeg_metrics() on older versions.
 
-    Filter graph topology (2-lane example, SDR):
+    Pipeline topology (2-lane example, SDR):
     ┌─ Input ──────────────────────────────────────────────────────────────┐
-    │ [0:v] → split=2 → [v0][ref0]                                         │
-    │                     [ref1]                                            │
-    │ Encode branch 0: [v0] → encoder_0 → [enc0] → output_0.mp4           │
-    │                                     [enc0] → dec0 → [dist0]          │
-    │ VMAF 0:          [dist0][ref0] → libvmaf → vmaf_0.json               │
-    │ Encode branch 1: similar ...                                          │
+    │ [0:v] → split=4 → [v0][ref0][v1][ref1]                               │
+    │ Encode graph: [v0] → output_0.mp4, [v1] → output_1.mp4               │
+    │ Loopback:     -dec 0:0 → [dec:0], -dec 1:0 → [dec:1]                 │
+    │ VMAF graph:   [dec:0][ref0] → libvmaf → vmaf_0.json                  │
+    │               [dec:1][ref1] → libvmaf → vmaf_1.json                  │
     └──────────────────────────────────────────────────────────────────────┘
 
     For HDR sources the normalise chain is applied to both [distN] and [refN]
@@ -550,14 +539,10 @@ def encode_multilane_with_vmaf(
     if not lanes:
         return {}
 
-    # ── Capability check — in-loop decode requires FFmpeg 7.0+ and enc filter ─
+    # ── Capability check — loopback decoders require FFmpeg 7.0+ ──────────────
     major, minor = _ffmpeg_version_tuple(cfg.ffmpeg_path)
-    if major < 7 or not _ffmpeg_has_enc_filter(cfg.ffmpeg_path):
-        reason = (
-            f"FFmpeg {major}.{minor} is older than 7.0"
-            if major < 7 else
-            f"FFmpeg {major}.{minor} build has no 'enc' filter"
-        )
+    if major < 7:
+        reason = f"FFmpeg {major}.{minor} is older than 7.0 (no loopback decoders)"
         log.warning(
             "In-loop VMAF unavailable (%s). "
             "Falling back to encode_multilane() + sequential VMAF.", reason,
@@ -606,92 +591,98 @@ def encode_multilane_with_vmaf(
             opts += ":feature=" + "|".join(features)
         return f"libvmaf={opts}"
 
-    # ── Filter graph ─────────────────────────────────────────────────────────
+    bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
+
+    # ── Encoding filter graph ─────────────────────────────────────────────────
     #
-    # We need 2N outputs from the input:
-    #   N encoder inputs:  [v0]..[vN-1]
-    #   N reference copies for VMAF: [ref0]..[refN-1]
+    # split=2N produces N encoder inputs plus N reference branches that the
+    # VMAF graph compares against the loopback-decoded outputs:
     #
-    # split=2N → [v0][ref0][v1][ref1]...[vN-1][refN-1]
+    #   [0:v] → split=2N → [v0][ref0]...[vN-1][refN-1]
     #
     filter_parts = []
     split_labels = "".join(f"[v{i}][ref{i}]" for i in range(n))
     filter_parts.append(f"[0:v]split={2*n}{split_labels}")
 
+    enc_inputs = []
+    ref_inputs = []
     for i, lane in enumerate(lanes):
-        # Scale branch (optional)
         if lane.width and lane.height:
             filter_parts.append(f"[v{i}]scale={lane.width}:{lane.height}[vs{i}]")
-            enc_in = f"[vs{i}]"
             filter_parts.append(f"[ref{i}]scale={lane.width}:{lane.height}[refs{i}]")
-            ref_in = f"[refs{i}]"
+            enc_inputs.append(f"[vs{i}]")
+            ref_inputs.append(f"[refs{i}]")
         else:
-            enc_in = f"[v{i}]"
-            ref_in = f"[ref{i}]"
+            enc_inputs.append(f"[v{i}]")
+            ref_inputs.append(f"[ref{i}]")
 
-        # Encoder → enc_out label
-        enc_out = f"[enc{i}]"
+    encoding_graph = ";".join(filter_parts)
 
-        # The enc filter wraps the encoder and exposes a decoded output.
-        # Syntax: [in]enc=c=ENCODER:OPTION=VALUE[enc_out][dec_out]
-        # where dec_out is the decoded (post-compress) frames for VMAF.
-        quality_flags = _quality_flags(cfg.codec, hw, lane.crf, lane.bitrate_kbps)
-        preset_flags  = _preset_flags(cfg.codec, hw, cfg.preset)
+    # ── VMAF filter graph ─────────────────────────────────────────────────────
+    #
+    # Output file i's stream 0 is encoded by lane i, then decoded back into
+    # the filtergraph by loopback decoder i (-dec i:0 → [dec:i]).
+    #
+    vmaf_parts = []
+    for i, lane in enumerate(lanes):
+        dec_in  = f"[dec:{i}]"
+        ref_in  = ref_inputs[i]
+        vmaf_out = f"[vmaf{i}]"
+        vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
 
-        # Build encoder option string for the enc filter
-        enc_opts = f"c={encoder}"
-        # Quality
-        for j in range(0, len(quality_flags) - 1, 2):
-            k = quality_flags[j].lstrip("-").replace(":", "_")
-            enc_opts += f":{k}={quality_flags[j+1]}"
-        # Preset
-        for j in range(0, len(preset_flags) - 1, 2):
-            k = preset_flags[j].lstrip("-").replace(":", "_")
-            enc_opts += f":{k}={preset_flags[j+1]}"
-
-        dec_out = f"[dec{i}]"
-        filter_parts.append(f"{enc_in}enc={enc_opts}{enc_out}{dec_out}")
-
-        # VMAF branch — apply HDR normalisation if needed
         if hdr:
-            filter_parts.append(f"{dec_out}{normalise}[dist_n{i}]")
-            filter_parts.append(f"{ref_in}{normalise}[ref_n{i}]")
-            filter_parts.append(
-                f"[dist_n{i}][ref_n{i}]{_vmaf_filter(lane.vmaf_log_path)}"
-            )
+            vmaf_parts.append(f"{dec_in}{normalise}[dist_n{i}]")
+            vmaf_parts.append(f"{ref_in}{normalise}[ref_n{i}]")
+            vmaf_parts.append(f"[dist_n{i}][ref_n{i}]{vmaf_opt}{vmaf_out}")
+        elif bit_depth > 8:
+            vmaf_parts.append(f"{dec_in}format=yuv420p[dist_8{i}]")
+            vmaf_parts.append(f"{ref_in}format=yuv420p[ref_8{i}]")
+            vmaf_parts.append(f"[dist_8{i}][ref_8{i}]{vmaf_opt}{vmaf_out}")
         else:
-            bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
-            if bit_depth > 8:
-                filter_parts.append(f"{dec_out}format=yuv420p[dist_8{i}]")
-                filter_parts.append(f"{ref_in}format=yuv420p[ref_8{i}]")
-                filter_parts.append(
-                    f"[dist_8{i}][ref_8{i}]{_vmaf_filter(lane.vmaf_log_path)}"
-                )
-            else:
-                filter_parts.append(
-                    f"{dec_out}{ref_in}{_vmaf_filter(lane.vmaf_log_path)}"
-                )
+            vmaf_parts.append(f"{dec_in}{ref_in}{vmaf_opt}{vmaf_out}")
 
-    filter_complex = ";".join(filter_parts)
+    vmaf_graph = ";".join(vmaf_parts)
 
     # ── Assemble FFmpeg command ───────────────────────────────────────────────
     fps_num = (cfg.color_meta or {}).get("fps_num", 0)
     cmd = [cfg.ffmpeg_path, "-y"]
     cmd += _hwaccel_flags(hw)
     cmd += ["-i", source]
-    cmd += ["-filter_complex", filter_complex]
+    cmd += ["-filter_complex", encoding_graph]
 
+    # Outputs 0..N-1 are the encoded lane files themselves.
     for i, lane in enumerate(lanes):
-        cmd += ["-map", f"[enc{i}]"]
-        cmd += ["-c:v", "copy"]         # stream copy — already encoded by enc filter
+        cmd += ["-map", enc_inputs[i]]
+        cmd += ["-an"]
+        cmd += ["-c:v", encoder]
         cmd += _container_tag_flags(cfg.codec, encoder)
-        cmd += _build_color_flags(cfg.color_meta, encoder, cfg.preserve_hdr)
+        cmd += _quality_flags(cfg.codec, hw, lane.crf, lane.bitrate_kbps)
+        cmd += _preset_flags(cfg.codec, hw, cfg.preset)
         cmd += _resolve_pix_fmt(cfg.color_meta, encoder, cfg.force_pix_fmt)
+        cmd += _build_color_flags(cfg.color_meta, encoder, cfg.preserve_hdr)
+
+        if cfg.keyframe_interval > 0:
+            cmd += ["-g", str(cfg.keyframe_interval)]
+            if hw not in ("nvenc", "videotoolbox", "qsv", "amf"):
+                cmd += ["-keyint_min", str(cfg.keyframe_interval)]
+
+        if cfg.threads > 0:
+            cmd += ["-threads", str(cfg.threads)]
 
         if fps_num > 0 and lane.output_path.lower().endswith(".mp4"):
             cmd += ["-video_track_timescale", str(fps_num)]
 
         cmd.append(lane.output_path)
+
+    # Decode each encoded output back into the filtergraph (stream 0 = video).
+    for i in range(n):
+        cmd += ["-dec", f"{i}:0"]
+
+    # Final null output drives the VMAF/PSNR/SSIM measurements.
+    cmd += ["-filter_complex", vmaf_graph]
+    for i in range(n):
+        cmd += ["-map", f"[vmaf{i}]"]
+    cmd += ["-an", "-f", "null", "-"]
 
     log_prefix = "(HDR PQ→linear→BT.709 normalisation) " if hdr else ""
     log.info(
