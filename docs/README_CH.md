@@ -40,7 +40,7 @@
                                     └── LadderGenerator  [ladder_generator.py]
                                             ├── RD 曲面预测
                                             │     （分辨率 × CRF 值）
-                                            ├── 凸包 → 帕累托最优档位
+                                            ├── 帕累托前沿 → 最优档位
                                             ├── 每个档位的逐镜头 CRF
                                             ├── HLS master.m3u8
                                             ├── DASH manifest.mpd
@@ -56,7 +56,7 @@
 
 **学习控制器** — 使用训练好的 `RDCurveModel` 根据内容特征预测最优 CRF，无需完整扫描。包含基于拉格朗日优化的 `TitleBudgetAllocator`，用于在分块之间分配标题级码率预算。
 
-**码率阶梯生成器** — 从训练好的模型生成内容自适应 ABR 码率阶梯。预测所有分辨率与 CRF 值组合的完整 RD 曲面，通过凸包分析找到帕累托最优工作点，并生成 HLS 和 DASH 清单。可选的 `--encode` 标志会使用多路并行编码对全部 rendition 进行编码。
+**码率阶梯生成器** — 从训练好的模型生成内容自适应 ABR 码率阶梯。预测所有分辨率与 CRF 值组合的完整 RD 曲面，通过帕累托前沿分析找到最优工作点，并生成 HLS 和 DASH 清单。可选的 `--encode` 标志会使用多路并行编码对全部 rendition 进行编码，并封装为可播放的纯视频 HLS/DASH 输出。
 
 ---
 
@@ -137,7 +137,7 @@ Meta 在 2026 年 3 月的工程博客中描述了两个已经进入 FFmpeg 8.0 
 
 **RD 曲面预测** — 在所有请求的 rendition 分辨率和 CRF 值上预测完整的（分辨率, CRF）→（VMAF, 码率）曲面。分辨率缩放使用内容感知启发式：复杂内容（高 SI）在降分辨率时质量下降比简单内容更多，而低分辨率编码器获得与 `scale^1.5` 成比例的码率优惠。
 
-**凸包选择** — 找到 RD 曲面的帕累托最优前沿 —— 即不存在其他工作点能以更低码率提供更高 VMAF 的工作点集合。这些是唯一值得作为阶梯档位考虑的工作点。
+**帕累托前沿选择** — 找到 RD 曲面的帕累托最优前沿 —— 即不存在其他工作点能以更低码率提供更高 VMAF 的工作点集合。这些是唯一值得作为阶梯档位考虑的工作点。
 
 **每个档位的逐镜头 CRF** — 每个档位使用来自 RDCurveModel 的逐镜头 CRF 分配，而非固定 CRF。在第 4 档（720p，目标 VMAF 85）内，简单的访谈镜头可能使用 CRF 26，而人群场景使用 CRF 18 —— 两者针对一致的感知质量，而非恒定码率。
 
@@ -316,7 +316,7 @@ python3 ladder_generator.py source.mov \
   --output-dir ./ladder_output
 ```
 
-输出：`ladder.json`（包含逐分块 CRF 分配的档位定义）、`master.m3u8`（HLS）、`manifest.mpd`（DASH），以及每个档位的占位媒体播放列表。
+输出：`ladder.json`（包含逐分块 CRF 分配的档位定义）、`master.m3u8`（HLS）、`manifest.mpd`（DASH），以及每个档位的媒体播放列表。启用 `--encode` 后会用可播放的纯视频 fMP4 HLS/DASH 分片和实测码率替换占位清单。
 
 ### 绘制 RD 曲线
 
@@ -376,7 +376,7 @@ Oracle 测量的是从母版到交付编码的质量损失。源文件必须是�
 | `ladder.json` | 包含逐分块 CRF 分配的档位定义 |
 | `master.m3u8` | HLS 主播放列表 |
 | `manifest.mpd` | DASH MPD |
-| `{rung_label}/media.m3u8` | 每个档位的 HLS 媒体播放列表（占位） |
+| `{rung_label}/media.m3u8` | 每个档位的 HLS 媒体播放列表（`--encode` 前为占位，之后为真实 fMP4 播放列表） |
 | `{rung_label}/chunk_NNNN.mp4` | 每个档位帧精确的编码分块（使用 `--encode`） |
 | `{rung_label}/vmaf_NNNN.json` | 每个档位的逐分块 VMAF 日志（使用 `--encode`） |
 

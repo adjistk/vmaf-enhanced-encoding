@@ -40,7 +40,7 @@ Training records (accumulated across titles)
                                     └── LadderGenerator  [ladder_generator.py]
                                             ├── RD surface prediction
                                             │     (resolutions × CRF values)
-                                            ├── Convex hull → Pareto-optimal rungs
+                                            ├── Pareto frontier → optimal rungs
                                             ├── Per-shot CRF per rung
                                             ├── HLS master.m3u8
                                             ├── DASH manifest.mpd
@@ -56,7 +56,7 @@ Training records (accumulated across titles)
 
 **Learned Controller** — uses a trained `RDCurveModel` to predict optimal CRF from content features without a full sweep. Includes `TitleBudgetAllocator` using Lagrange optimization for bitrate budget distribution across chunks.
 
-**Ladder Generator** — generates a content-adaptive ABR bitrate ladder from a trained model. Predicts the full RD surface across resolutions and CRF values, finds the Pareto-optimal operating points via convex hull analysis, and produces HLS and DASH manifests. Optional `--encode` flag runs all renditions using multi-lane parallel encoding.
+**Ladder Generator** — generates a content-adaptive ABR bitrate ladder from a trained model. Predicts the full RD surface across resolutions and CRF values, finds the Pareto-optimal operating points via Pareto frontier analysis, and produces HLS and DASH manifests. Optional `--encode` flag runs all renditions using multi-lane parallel encoding and packages playable video-only HLS/DASH output.
 
 ---
 
@@ -137,7 +137,7 @@ The `LaneSpec` dataclass provides the interface between oracle sweep logic and t
 
 **RD surface prediction** — predicts the full (resolution, CRF) → (VMAF, bitrate) surface across all requested rendition resolutions and CRF values. Resolution scaling uses a content-aware heuristic: complex content (high SI) degrades more when downscaled than simple content, and lower resolution encoders receive a bitrate credit proportional to `scale^1.5`.
 
-**Convex hull selection** — finds the Pareto-optimal frontier of the RD surface — the set of operating points where no other point delivers higher VMAF at lower bitrate. These are the only operating points worth considering as ladder rungs.
+**Pareto frontier selection** — finds the Pareto-optimal frontier of the RD surface — the set of operating points where no other point delivers higher VMAF at lower bitrate. These are the only operating points worth considering as ladder rungs.
 
 **Per-shot CRF per rung** — each rung uses per-shot CRF assignments from the RDCurveModel rather than a fixed CRF. Within rung 4 (720p, VMAF 85 target), an easy interview shot might use CRF 26 while a crowd scene uses CRF 18 — both targeting consistent perceptual quality rather than constant bitrate.
 
@@ -316,7 +316,7 @@ python3 ladder_generator.py source.mov \
   --output-dir ./ladder_output
 ```
 
-Outputs: `ladder.json` (rung definitions with per-chunk CRF assignments), `master.m3u8` (HLS), `manifest.mpd` (DASH), and per-rung stub media playlists.
+Outputs: `ladder.json` (rung definitions with per-chunk CRF assignments), `master.m3u8` (HLS), `manifest.mpd` (DASH), and per-rung media playlists. Running with `--encode` replaces the placeholder manifests with playable video-only fMP4 HLS/DASH segments and measured bitrates.
 
 ### Plot RD curves
 
@@ -376,7 +376,7 @@ Ladder generator produces in `--output-dir`:
 | `ladder.json` | Rung definitions with per-chunk CRF assignments |
 | `master.m3u8` | HLS master playlist |
 | `manifest.mpd` | DASH MPD |
-| `{rung_label}/media.m3u8` | Per-rung HLS media playlist (stub) |
+| `{rung_label}/media.m3u8` | Per-rung HLS media playlist (placeholder until `--encode`; real fMP4 playlist after) |
 | `{rung_label}/chunk_NNNN.mp4` | Frame-exact encoded chunks per rung (with `--encode`) |
 | `{rung_label}/vmaf_NNNN.json` | Per-chunk VMAF logs per rung (with `--encode`) |
 

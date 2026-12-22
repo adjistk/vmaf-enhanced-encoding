@@ -212,7 +212,6 @@ class DynamicOptimizerConfig:
     optimize_mode: str = "crf"         # "crf" or "bitrate"
     detector: str = "ffmpeg"           # "ffmpeg" or "pyscenedetect"
     no_concat: bool = False            # skip final FFmpeg concat step
-    snap_to_keyframes: bool = True     # snap shot boundaries to source keyframes before extraction
     encoder_context_duration: float = 2.0  # seconds of pre-roll context for encoder look-ahead (0 = disabled)
     chunk_dir: str = ""                # populated at runtime (output_dir/chunks)
 
@@ -1507,6 +1506,7 @@ def run_ffmpeg_metrics(
     ref_path = reference_override or cfg.reference
     psnr_stats = f"{json_out}.psnr.stats"
     ssim_stats = f"{json_out}.ssim.stats"
+    _safe_remove(json_out)      # stale log must not be mistaken for this run's output
     _safe_remove(psnr_stats)
     _safe_remove(ssim_stats)
 
@@ -1658,6 +1658,60 @@ def run_ffmpeg_metrics(
             cmd += ["-map", m]
         cmd += ["-f", "null", "-"]
         return _run_ffmpeg_guarded(cmd, cfg, hw_gate=False, cuda_gate=cuda)
+
+    # ── VMAF-disabled path: PSNR/SSIM only via CPU filters ────────────────────
+    if not cfg.enable_vmaf:
+        if not (cfg.enable_psnr or cfg.enable_ssim):
+            return {}
+        parts = []
+        ref_steps = [s for s in (ref_pre_filter, scale_ref) if s]
+        if ref_steps:
+            parts.append(f"[1:v]{','.join(ref_steps)}[ref_in]")
+            ref_label = "[ref_in]"
+        else:
+            ref_label = "[1:v]"
+        if dist_pre_filter:
+            parts.append(f"[0:v]{dist_pre_filter}[dist_in]")
+            dist_label = "[dist_in]"
+        else:
+            dist_label = "[0:v]"
+        if cfg.hdr_vmaf_normalise:
+            parts.append(f"{dist_label}{normalise}[dist_n]")
+            parts.append(f"{ref_label}{normalise}[ref_n]")
+            dist_label, ref_label = "[dist_n]", "[ref_n]"
+        else:
+            bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
+            if bit_depth > 8:
+                parts.append(f"{dist_label}format=yuv420p[dist_8]")
+                parts.append(f"{ref_label}format=yuv420p[ref_8]")
+                dist_label, ref_label = "[dist_8]", "[ref_8]"
+        metric_parts, maps = _build_cpu_metric_filter_parts(
+            dist_label, ref_label,
+            need_psnr=cfg.enable_psnr,
+            need_ssim=cfg.enable_ssim,
+            psnr_stats=psnr_stats,
+            ssim_stats=ssim_stats,
+        )
+        parts.extend(metric_parts)
+        log.info("Running FFmpeg PSNR/SSIM metrics (VMAF disabled) …")
+        result = _run_vmaf_cmd(";".join(parts), maps, cuda=False)
+        if result.returncode != 0:
+            _safe_remove(psnr_stats)
+            _safe_remove(ssim_stats)
+            log.error("FFmpeg PSNR/SSIM failed:\n%s", result.stderr)
+            return {}
+        out = {
+            "vmaf_frames": [], "psnr_frames": [], "ssim_frames": [],
+            "vmaf": None, "psnr": None, "ssim": None,
+        }
+        out = _merge_stats_metrics(
+            out,
+            psnr_stats if cfg.enable_psnr else "",
+            ssim_stats if cfg.enable_ssim else "",
+        )
+        _safe_remove(psnr_stats)
+        _safe_remove(ssim_stats)
+        return out
 
     result = _run_vmaf_cmd(filter_complex, maps, cuda=use_cuda)
 
@@ -1994,29 +2048,46 @@ def probe_color_metadata(cfg: EvalConfig, path: str = "") -> dict:
         except (ValueError, ZeroDivisionError):
             meta["fps"] = 0.0
 
-        # total_frames: priority order
-        #   1. nb_read_frames (-count_frames): actual decoded presentation frames.
-        #      Authoritative for HEVC which inflates nb_frames with buffered/delay
-        #      frames that never appear on the display timeline.
-        #   2. round(duration * fps): reliable when the container duration is
-        #      accurate (MP4/MOV/MKV with a clean edit list).
-        #   3. nb_frames: last resort — often correct for H.264/VP9/AV1 but wrong
-        #      for HEVC streams with encoder-delay frames.
-        presented = probe_presented_frame_count(cfg, target)
+        # total_frames: full decode (probe_presented_frame_count) is authoritative
+        # for HEVC because nb_frames includes encoder-delay frames that never
+        # appear on the display timeline.  For other codecs prefer cheap header
+        # metadata and only fall back to decoding when that is unavailable.
+        codec_name = (meta["source_codec"] or "").lower()
+        presented = 0
+        if codec_name in ("hevc", "h265") or not stream.get("nb_frames"):
+            presented = probe_presented_frame_count(cfg, target)
+
+        total_frames = 0
         if presented > 0:
-            meta["total_frames"] = presented
+            total_frames = presented
             log.debug("total_frames from decoded frame count: %d", presented)
         else:
             try:
-                meta["total_frames"] = round(float(stream["duration"]) * meta["fps"])
-                log.debug("total_frames from duration×fps: %d", meta["total_frames"])
+                if meta["fps"] > 0:
+                    total_frames = int(round(float(stream["duration"]) * meta["fps"]))
+                    if total_frames > 0:
+                        log.debug("total_frames from duration×fps: %d", total_frames)
             except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                pass
+            if total_frames <= 0:
                 try:
-                    meta["total_frames"] = int(stream["nb_frames"])
-                    log.debug("total_frames from container nb_frames: %d", meta["total_frames"])
-                except (KeyError, TypeError, ValueError):
-                    log.warning("Could not determine total_frames from any source; using 0")
-                    meta["total_frames"] = 0
+                    nbf = int(stream.get("nb_frames") or 0)
+                    if nbf > 0:
+                        total_frames = nbf
+                        log.debug("total_frames from container nb_frames: %d", total_frames)
+                except (TypeError, ValueError):
+                    pass
+            if total_frames <= 0:
+                presented = probe_presented_frame_count(cfg, target)
+                if presented > 0:
+                    total_frames = presented
+                    log.debug("total_frames from decoded frame count: %d", presented)
+
+        if total_frames > 0:
+            meta["total_frames"] = total_frames
+        else:
+            log.warning("Could not determine total_frames from any source; using 0")
+            meta["total_frames"] = 0
     except (json.JSONDecodeError, IndexError):
         pass
 
@@ -2172,19 +2243,15 @@ def _resolve_pix_fmt(color_meta: dict, codec: str, force_pix_fmt: str = "") -> l
     return ["-pix_fmt", "yuv420p"]
 
 
-def get_keyframe_timestamps(cfg: EvalConfig) -> list[float]:
-    """
-    Return all keyframe (IDR/I-frame) timestamps from the reference video.
-    Uses ffprobe packet flags — much faster than decoding frames since it only
-    reads packet headers. A 'K' in the flags field indicates a keyframe.
-    """
+def _probe_keyframe_times(cfg: EvalConfig, path: str) -> list[float]:
+    """Return sorted keyframe timestamps for any video file (packet headers only)."""
     cmd = [
         cfg.ffprobe_path, "-v", "quiet",
         "-select_streams", "v:0",
         "-show_packets",
         "-show_entries", "packet=pts_time,flags",
         "-of", "csv=p=0",
-        cfg.reference,
+        path,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
     timestamps: list[float] = []
@@ -2197,8 +2264,18 @@ def get_keyframe_timestamps(cfg: EvalConfig) -> list[float]:
                     timestamps.append(round(pts, 4))
             except (ValueError, IndexError):
                 pass
-    log.info("  Source keyframes: %d found", len(timestamps))
     return sorted(timestamps)
+
+
+def get_keyframe_timestamps(cfg: EvalConfig) -> list[float]:
+    """
+    Return all keyframe (IDR/I-frame) timestamps from the reference video.
+    Uses ffprobe packet flags — much faster than decoding frames since it only
+    reads packet headers. A 'K' in the flags field indicates a keyframe.
+    """
+    timestamps = _probe_keyframe_times(cfg, cfg.reference)
+    log.info("  Source keyframes: %d found", len(timestamps))
+    return timestamps
 
 
 def get_keyframe_frames(cfg: EvalConfig) -> list[int]:
@@ -2215,11 +2292,12 @@ def get_keyframe_frames(cfg: EvalConfig) -> list[int]:
     fps = (cfg.color_meta or {}).get("fps", 0.0)
     if not fps:
         return []
-    return sorted(
-        round(t * fps)
-        for t in get_keyframe_timestamps(cfg)
-        if t >= 0.0   # drop negative-DTS sentinel frames common in HEVC streams
-    )
+    frames = []
+    for t in get_keyframe_timestamps(cfg):
+        if t < 0.0:
+            continue   # drop negative-DTS sentinel frames common in HEVC streams
+        frames.append(int(math.floor(t * fps + 0.5)))
+    return sorted(set(frames))
 
 
 def _context_start_frame(
@@ -2251,43 +2329,6 @@ def _context_start_frame(
     return max(0, min(candidates))
 
 
-def snap_boundaries_to_keyframes(
-    boundaries: list[float],
-    keyframe_times: list[float],
-) -> list[float]:
-    """
-    Snap each detected shot boundary to the nearest source keyframe timestamp.
-
-    Why this matters: split_chunk() uses stream-copy (-c copy) which can only
-    start at keyframe boundaries. Without snapping, the seek lands at the nearest
-    keyframe BEFORE the boundary, creating a duplicate-frame overlap between
-    adjacent chunks in the final concat. Snapping eliminates that drift.
-    """
-    if not keyframe_times:
-        log.warning("No keyframe timestamps available — boundaries not snapped.")
-        return boundaries
-
-    snapped: list[float] = []
-    for t in boundaries:
-        # Floor snap: always choose the keyframe AT OR BEFORE the boundary.
-        # "Nearest" can snap forward into the next scene, causing the previous
-        # chunk's stream-copy extraction to include frames from the wrong scene.
-        # Floor snap ensures we never reach past the detected cut point.
-        candidates = [k for k in keyframe_times if k <= t]
-        nearest = max(candidates) if candidates else keyframe_times[0]
-        drift = abs(nearest - t)
-        if drift > 0.04:    # log only non-trivial snaps
-            log.debug("  Snap %.4fs → %.4fs (drift %.4fs)", t, nearest, drift)
-        snapped.append(nearest)
-
-    unique = sorted(set(snapped))
-    merged = len(boundaries) - len(unique)
-    if merged > 0:
-        log.info("  Keyframe snap: %d boundaries merged (two shots mapped to same keyframe)",
-                 merged)
-    return unique
-
-
 def detect_boundaries_ffmpeg(cfg: EvalConfig, do_cfg: DynamicOptimizerConfig) -> list[int]:
     """
     Detect shot boundaries using FFmpeg's select+showinfo filter.
@@ -2304,16 +2345,31 @@ def detect_boundaries_ffmpeg(cfg: EvalConfig, do_cfg: DynamicOptimizerConfig) ->
     log.info("Shot detection: FFmpeg select filter (threshold=%.3f) …", threshold)
     result = subprocess.run(cmd, capture_output=True, text=True)
 
+    fps = (cfg.color_meta or {}).get("fps", 0.0)
+    if not fps:
+        cfg.color_meta = probe_color_metadata(cfg)
+        fps = (cfg.color_meta or {}).get("fps", 0.0)
+    if not fps:
+        log.warning("Shot detection: source fps unavailable — cannot convert timestamps to frames.")
+        return []
+
     boundaries: list[int] = []
     for line in result.stderr.splitlines():
-        if "Parsed_showinfo" in line and "n:" in line:
-            # showinfo emits "n:FRAME_NUM" — extract the decoded frame index directly.
-            # This is the authoritative integer frame number, not a float timestamp.
-            m = re.search(r"\bn:(\d+)\b", line)
-            if m:
-                frame = int(m.group(1))
-                if frame > 0:           # exclude frame 0 (always the start, not a boundary)
-                    boundaries.append(frame)
+        if "Parsed_showinfo" not in line:
+            continue
+        # With select(), showinfo's `n:` is the POST-select output counter, not the
+        # source frame index.  The source timeline position is pts_time (seconds),
+        # which we convert to an integer frame index using the source fps.
+        m = re.search(r"pts_time:\s*([-+]?[0-9]*\.?[0-9]+)", line)
+        if not m:
+            continue
+        try:
+            t = float(m.group(1))
+        except ValueError:
+            continue
+        frame = int(round(t * fps))
+        if frame > 0:           # exclude frame 0 (always the start, not a boundary)
+            boundaries.append(frame)
 
     unique = sorted(set(boundaries))
     log.info("  Detected %d shot boundaries (frame indices)", len(unique))
@@ -2529,15 +2585,19 @@ def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
         # Per-frame data for temporal plots comes from the VMAF JSON log.
         if wants_metrics:
             metrics = {}
-            if os.path.exists(vmaf_log):
+            if cfg.enable_vmaf and os.path.exists(vmaf_log):
                 try:
                     metrics = parse_vmaf_log(vmaf_log)
                 except Exception as e:
                     log.warning("Could not parse VMAF log %s: %s", vmaf_log, e)
-            result.vmaf = metrics.get("vmaf") if metrics.get("vmaf") is not None else outcome.get("vmaf")
+            if cfg.enable_vmaf:
+                result.vmaf = (
+                    metrics.get("vmaf") if metrics.get("vmaf") is not None
+                    else outcome.get("vmaf")
+                )
+                result.vmaf_frames = metrics.get("vmaf_frames", [])
             result.psnr = metrics.get("psnr") if metrics.get("psnr") is not None else outcome.get("psnr")
             result.ssim = metrics.get("ssim") if metrics.get("ssim") is not None else outcome.get("ssim")
-            result.vmaf_frames = metrics.get("vmaf_frames", [])
             result.psnr_frames = metrics.get("psnr_frames") or outcome.get("psnr_frames", [])
 
         # AVQT
@@ -2700,16 +2760,20 @@ def encode_chunk_final(
         "-avoid_negative_ts", "make_zero",   # reset PTS for concat demuxer
     ]
 
-    if chunk.preroll_frames == 0:
-        cmd = _encode_cmd(chunk.start_time, chunk.duration) + _no_preroll_tail + [out_path]
-
+    def _encode_no_preroll() -> str:
+        """Frame-exact cold-start encode (primary or fallback path)."""
+        cmd_np = _encode_cmd(chunk.start_time, chunk.duration) + _no_preroll_tail + [out_path]
         log.info("[Chunk %04d] No-preroll encode: %d frames from %.3fs",
                  chunk.index, chunk.frame_count, chunk.start_time)
-        result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True)
-        if result.returncode != 0:
-            log.error("No-preroll encode failed:\n%s", result.stderr)
+        res = _run_ffmpeg_guarded(cmd_np, cfg, hw_gate=True)
+        if res.returncode != 0:
+            log.error("No-preroll encode failed:\n%s", res.stderr)
+            _safe_remove(out_path)
             return ""
         return out_path
+
+    if chunk.preroll_frames == 0:
+        return _encode_no_preroll()
 
     # ── Context path ───────────────────────────────────────────────────────────
     temp_path = out_path + "_ctx.mp4"
@@ -2736,23 +2800,34 @@ def encode_chunk_final(
     if result.returncode != 0:
         log.error("Context encode failed — falling back to no-preroll:\n%s", result.stderr)
         _safe_remove(temp_path)
-        # Fallback: encode without pre-roll (cold start, but frame-exact output).
-        cmd2 = _encode_cmd(chunk.start_time, chunk.duration) + _no_preroll_tail + [out_path]
-        result2 = _run_ffmpeg_guarded(cmd2, cfg, hw_gate=True)
-        if result2.returncode != 0:
-            log.error("No-preroll fallback also failed:\n%s", result2.stderr)
-            return ""
-        return out_path
+        return _encode_no_preroll()
+
+    # Verify the forced IDR exists at the expected position before stream-copy
+    # trimming.  Timestamp rounding could otherwise make -ss snap to frame 0.
+    target_trim_t = chunk.preroll_frames / chunk.fps
+    temp_kfs = _probe_keyframe_times(cfg, temp_path)
+    matched_kf = None
+    if temp_kfs and chunk.fps:
+        nearest = min(temp_kfs, key=lambda t: abs(t - target_trim_t))
+        if abs(nearest - target_trim_t) <= 0.5 / chunk.fps:
+            matched_kf = nearest
+    if matched_kf is None:
+        log.warning(
+            "[Chunk %04d] Forced IDR not found near %.3fs in context encode "
+            "(keyframes=%s) — falling back to no-preroll.",
+            chunk.index, target_trim_t, temp_kfs[:10],
+        )
+        _safe_remove(temp_path)
+        return _encode_no_preroll()
 
     # Stream-copy trim: discard the pre-roll, output exactly chunk.frame_count frames.
     #
-    # -ss preroll_frames/fps  → seek to the IDR we forced at that frame index.
-    #   Since context_start_frame is keyframe-aligned and the encode produced
-    #   an IDR at expr:eq(n,preroll_frames), this seek lands precisely on that IDR.
-    # -t chunk.duration       → timestamp-based upper bound (belt).
-    # -frames:v frame_count   → frame-count hard stop (suspenders).
-    # -avoid_negative_ts make_zero → resets PTS to 0 for clean concat input.
-    trim_ss = chunk.preroll_frames / chunk.fps   # exact rational, no float drift
+    # -ss matched_kf + half a frame → floor keyframe seek selects the verified
+    #   forced IDR, never the preceding keyframe despite timestamp rounding.
+    # -t chunk.duration             → timestamp-based upper bound (belt).
+    # -frames:v frame_count         → frame-count hard stop (suspenders).
+    # -avoid_negative_ts make_zero  → resets PTS to 0 for clean concat input.
+    trim_ss = matched_kf + 0.5 / chunk.fps
     trim_cmd = [
         cfg.ffmpeg_path, "-y",
         "-ss", str(trim_ss),
@@ -2769,6 +2844,16 @@ def encode_chunk_final(
     if result2.returncode != 0:
         log.error("Context trim failed:\n%s", result2.stderr)
         return ""
+
+    actual_frames = probe_frame_count(cfg, out_path)
+    if actual_frames > 0 and actual_frames != chunk.frame_count:
+        log.warning(
+            "[Chunk %04d] Context trim produced %d frames (expected %d) — "
+            "falling back to no-preroll encode.",
+            chunk.index, actual_frames, chunk.frame_count,
+        )
+        _safe_remove(out_path)
+        return _encode_no_preroll()
 
     return out_path
 
@@ -3006,17 +3091,25 @@ def _process_chunk(
 def aggregate_metrics_do(chunk_results: list) -> dict:
     """
     Compute frame-count-weighted aggregate VMAF, PSNR, and mean bitrate.
+    Failed chunks (no final encoded output) are excluded from all averages.
     Architecture choice: VMAF is measured per-chunk (in _process_chunk) then
     aggregated here — no full-video reconstruction is needed before measuring quality.
     """
-    total_frames = sum(cr.chunk.frame_count for cr in chunk_results)
+    valid = [cr for cr in chunk_results if cr.final_encoded_path]
+    skipped = len(chunk_results) - len(valid)
+    if skipped:
+        log.warning(
+            "Aggregate metrics: excluding %d failed chunk(s) of %d.",
+            skipped, len(chunk_results),
+        )
+    total_frames = sum(cr.chunk.frame_count for cr in valid)
     if total_frames == 0:
         return {"vmaf": None, "psnr": None, "bitrate_kbps": 0.0}
 
     def weighted_mean(attr: str) -> Optional[float]:
         pairs = [
             (getattr(cr, attr), cr.chunk.frame_count)
-            for cr in chunk_results
+            for cr in valid
             if getattr(cr, attr) is not None
         ]
         if not pairs:
@@ -3029,6 +3122,33 @@ def aggregate_metrics_do(chunk_results: list) -> dict:
         "psnr":         weighted_mean("psnr"),
         "bitrate_kbps": weighted_mean("bitrate_kbps") or 0.0,
     }
+
+
+def _assemble_final_chunks(
+    cfg: EvalConfig,
+    do_cfg: DynamicOptimizerConfig,
+    chunk_results: list,
+) -> str:
+    """Concat all chunk outputs, but only if every chunk encoded successfully."""
+    if do_cfg.no_concat:
+        return ""
+    if not chunk_results:
+        log.warning("No chunk results to concatenate.")
+        return ""
+    failed = [
+        cr.chunk.index
+        for cr in chunk_results
+        if not cr.final_encoded_path or not os.path.exists(cr.final_encoded_path)
+    ]
+    if failed:
+        shown = ", ".join(f"{i:04d}" for i in failed[:20])
+        suffix = " …" if len(failed) > 20 else ""
+        log.error(
+            "Final concat aborted: %d/%d chunk(s) failed to encode (%s%s).",
+            len(failed), len(chunk_results), shown, suffix,
+        )
+        return ""
+    return concat_chunks(cfg, do_cfg, chunk_results)
 
 
 def concat_chunks(
@@ -3044,7 +3164,8 @@ def concat_chunks(
     manifest = os.path.join(do_cfg.chunk_dir, "concat_manifest.txt")
     with open(manifest, "w") as f:
         for cr in ordered:
-            f.write(f"file '{os.path.abspath(cr.final_encoded_path)}'\n")
+            path = os.path.abspath(cr.final_encoded_path).replace("\\", "/")
+            f.write(f"file '{path}'\n")
 
     out_path = os.path.join(cfg.output_dir,
                             Path(cfg.reference).stem + "_dynamic_optimized.mp4")
@@ -3181,11 +3302,7 @@ def run_dynamic_optimizer(
              agg["bitrate_kbps"])
 
     # ── 5. Concatenate final chunks ───────────────────────────────────────────
-    final_path = ""
-    if not do_cfg.no_concat:
-        valid = [cr for cr in chunk_results if cr.final_encoded_path]
-        if valid:
-            final_path = concat_chunks(cfg, do_cfg, valid)
+    final_path = _assemble_final_chunks(cfg, do_cfg, chunk_results)
 
     return DynamicOptimizerResult(
         chunk_results=chunk_results,
@@ -3403,7 +3520,8 @@ class RDCurveModel:
         if p is None:
             return None
         e = p.get("e", 0.0)
-        return p["a"] + p["b"] * crf + e * crf * crf
+        vmaf = p["a"] + p["b"] * crf + e * crf * crf
+        return max(0.0, min(100.0, vmaf))
 
     def predict_rate_kbps(self, features: dict, crf: float) -> Optional[float]:
         """Predict bitrate (kbps) for given content features at a given CRF."""
@@ -3441,6 +3559,8 @@ class RDCurveModel:
 
         a, b, e = p["a"], p["b"], p.get("e", 0.0)
         lo, hi  = crf_range
+        if not (_math.isfinite(a) and _math.isfinite(b) and _math.isfinite(e)):
+            return None
 
         if abs(e) < 1e-8:
             # Linear model (version-1 weights or degenerate quadratic)
@@ -3451,7 +3571,7 @@ class RDCurveModel:
 
         # Quadratic: e·CRF² + b·CRF + (a - vmaf_target) = 0
         disc = b * b - 4.0 * e * (a - vmaf_target)
-        if disc < 0:
+        if not _math.isfinite(disc) or disc < 0:
             # No real root — curve never crosses vmaf_target in the reals.
             # Clamp to the end of the range that maximises predicted quality.
             return lo if self.predict_vmaf(features, lo) >= vmaf_target else hi
@@ -3459,13 +3579,16 @@ class RDCurveModel:
         sqrt_disc = _math.sqrt(disc)
         root1 = (-b + sqrt_disc) / (2.0 * e)
         root2 = (-b - sqrt_disc) / (2.0 * e)
+        roots = [r for r in (root1, root2) if _math.isfinite(r)]
+        if not roots:
+            return None
 
         # Pick the root closest to the target VMAF after clamping to [lo, hi]
         def _score(r: float) -> float:
             c = max(lo, min(hi, r))
             return abs(a + b * c + e * c * c - vmaf_target)
 
-        raw = root1 if _score(root1) <= _score(root2) else root2
+        raw = min(roots, key=_score)
         return int(round(max(lo, min(hi, raw))))
 
     # ── Persistence ───────────────────────────────────────────────────────────
@@ -3492,6 +3615,12 @@ class RDCurveModel:
         """
         with open(path) as f:
             data = json.load(f)
+        file_keys = data.get("feature_keys")
+        if file_keys is not None and list(file_keys) != list(cls.FEATURE_KEYS):
+            raise ValueError(
+                f"Model feature_keys {list(file_keys)} do not match current "
+                f"FEATURE_KEYS {list(cls.FEATURE_KEYS)}; re-train the model with current code."
+            )
         m = cls()
         m._weights        = data["weights"]
         m._training_count = data.get("training_count", 0)
@@ -3531,14 +3660,15 @@ class TitleBudgetAllocator:
     Distribute a title-level bit budget across shots via Lagrange multiplier search.
 
     Solves the convex rate-distortion optimisation problem:
-        max  Σ_i  VMAF_i(CRF_i)
+        max  Σ_i  duration_i · VMAF_i(CRF_i)
         s.t. Σ_i  rate_i(CRF_i) · duration_i  ≤  total_budget_kilobits
 
     Via the Lagrangian decomposition (classic Everett / slope optimisation):
         For a fixed multiplier λ (price-per-kilobit):
           Each shot independently picks the CRF that maximises
-            VMAF_i(CRF) − λ · rate_i(CRF) · duration_i
-          (the sub-problems are independent → trivially parallel if desired)
+            VMAF_i(CRF) − λ · rate_i(CRF)
+          (duration is constant within a shot, so it factors out of the
+          per-shot argmax while remaining in the budget constraint)
         Binary search on λ finds the value that makes the budget constraint tight.
 
     The λ=0 solution ignores rate and maximises VMAF everywhere.
@@ -3571,26 +3701,38 @@ class TitleBudgetAllocator:
 
         crf_grid = list(range(crf_range[0], crf_range[1] + 1))
 
-        def best_crf_for_lambda(feats: dict, duration: float, lam: float) -> int:
-            """CRF that maximises VMAF − λ·rate·duration for this shot."""
-            best_crf, best_score = crf_grid[-1], float("-inf")
+        # Precompute predictions once per (chunk, CRF) — the binary search below
+        # would otherwise re-run model inference on every iteration.
+        per_chunk_preds: list[dict] = []
+        for feats in chunk_features:
+            pred_map = {}
             for crf in crf_grid:
                 vmaf = model.predict_vmaf(feats, crf)
                 rate = model.predict_rate_kbps(feats, crf)
                 if vmaf is None or rate is None:
                     continue
-                score = vmaf - lam * rate * duration
+                pred_map[crf] = (vmaf, rate)
+            per_chunk_preds.append(pred_map)
+
+        def best_crf_for_lambda(idx: int, lam: float) -> int:
+            """CRF that maximises duration-weighted VMAF − λ·total_bits for this shot."""
+            pred_map = per_chunk_preds[idx]
+            if not pred_map:
+                return crf_grid[-1]
+            best_crf, best_score = crf_grid[-1], float("-inf")
+            for crf, (vmaf, rate) in pred_map.items():
+                score = vmaf - lam * rate
                 if score > best_score:
                     best_score, best_crf = score, crf
             return best_crf
 
         def total_bits_for_lambda(lam: float) -> float:
             total = 0.0
-            for chunk, feats in zip(chunks, chunk_features):
-                crf  = best_crf_for_lambda(feats, chunk.duration, lam)
-                rate = model.predict_rate_kbps(feats, crf)
-                if rate:
-                    total += rate * chunk.duration
+            for idx, chunk in enumerate(chunks):
+                crf = best_crf_for_lambda(idx, lam)
+                pair = per_chunk_preds[idx].get(crf)
+                if pair and pair[1]:
+                    total += pair[1] * chunk.duration
             return total
 
         # ── Binary search on λ ────────────────────────────────────────────────
@@ -3616,16 +3758,15 @@ class TitleBudgetAllocator:
         # ── Compute final per-chunk CRF assignments at λ* ─────────────────────
         assignments: dict[int, int] = {}
         pred_bits = 0.0
-        for chunk, feats in zip(chunks, chunk_features):
-            crf = best_crf_for_lambda(feats, chunk.duration, lam_star)
+        for idx, chunk in enumerate(chunks):
+            crf = best_crf_for_lambda(idx, lam_star)
             assignments[chunk.index] = crf
-            rate = model.predict_rate_kbps(feats, crf) or 0.0
+            vmaf_pred, rate_pred = per_chunk_preds[idx].get(crf, (None, None))
+            rate = rate_pred or 0.0
             pred_bits += rate * chunk.duration
             log.debug(
                 "[Chunk %04d] Allocator → CRF %d  pred VMAF=%.1f  pred rate=%.0f kbps",
-                chunk.index, crf,
-                model.predict_vmaf(feats, crf) or 0,
-                rate,
+                chunk.index, crf, vmaf_pred or 0, rate,
             )
 
         pred_mean_rate = pred_bits / total_duration if total_duration > 0 else 0.0
@@ -3854,11 +3995,7 @@ def run_learned_controller(
         agg["bitrate_kbps"],
     )
 
-    final_path = ""
-    if not do_cfg.no_concat:
-        valid = [cr for cr in chunk_results if cr.final_encoded_path]
-        if valid:
-            final_path = concat_chunks(cfg, do_cfg, valid)
+    final_path = _assemble_final_chunks(cfg, do_cfg, chunk_results)
 
     return DynamicOptimizerResult(
         chunk_results=chunk_results,
@@ -4262,10 +4399,10 @@ def _find_vmaf_model(color_meta: dict) -> str:
 
     # Candidate filenames in preference order
     candidates = (
-    ["vmaf_v0.6.1.json", "vmaf_4k_v0.6.1.json",
-     "vmaf_float_v0.6.1.json", "vmaf_float_4k_v0.6.1.json"]
+    ["vmaf_float_4k_v0.6.1.json", "vmaf_4k_v0.6.1.json",
+     "vmaf_float_v0.6.1.json", "vmaf_v0.6.1.json"]
     if is_4k else
-    ["vmaf_v0.6.1.json", "vmaf_float_v0.6.1.json"]
+    ["vmaf_float_v0.6.1.json", "vmaf_v0.6.1.json"]
     )
 
     for dir_pattern in _VMAF_MODEL_DIRS:
@@ -4505,7 +4642,6 @@ def write_run_manifest(
             "vmaf_target":            do_cfg.vmaf_target,
             "optimize_mode":          do_cfg.optimize_mode,
             "detector":               do_cfg.detector,
-            "snap_to_keyframes":      do_cfg.snap_to_keyframes,
             "encoder_context_s":      do_cfg.encoder_context_duration,
         }
 
@@ -4892,9 +5028,6 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Scene detection backend; pyscenedetect requires: pip install scenedetect")
     do.add_argument("--no-concat", action="store_true",
                     help="Skip final FFmpeg concat; leave per-chunk encodes in place")
-    do.add_argument("--no-snap-keyframes", action="store_true",
-                    help="Disable keyframe boundary snapping. Without snapping, stream-copy "
-                         "extraction may produce duplicate frames at chunk seams in the final concat.")
     do.add_argument("--encoder-context", type=float, default=2.0, metavar="SECONDS",
                     help="Pre-roll context duration for encoder look-ahead warm-up (default: 2.0s). "
                          "The encoder sees this many seconds of prior frames before the chunk "
@@ -5035,7 +5168,6 @@ def main():
             optimize_mode=args.optimize_mode,
             detector=args.detector,
             no_concat=args.no_concat,
-            snap_to_keyframes=not args.no_snap_keyframes,
             encoder_context_duration=args.encoder_context,
         )
 

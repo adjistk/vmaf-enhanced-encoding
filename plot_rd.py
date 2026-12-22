@@ -47,8 +47,16 @@ CODEC_COLORS = [
 class Series:
     """One codec/config's worth of results."""
     label: str
-    bitrates: list = field(default_factory=list)
-    scores: dict = field(default_factory=dict)   # metric → [float]
+    bitrates: list = field(default_factory=list)          # all valid row bitrates, sorted
+    scores: dict = field(default_factory=dict)            # metric → [float] sorted by bitrate
+    bitrates_by_metric: dict = field(default_factory=dict)  # metric → [float] aligned to scores
+
+    def points(self, metric: str) -> tuple:
+        """Return (bitrates, scores) aligned for one metric, sorted by bitrate."""
+        return (
+            self.bitrates_by_metric.get(metric, []),
+            self.scores.get(metric, []),
+        )
 
 
 def load_csv(path: str) -> list[dict]:
@@ -61,25 +69,28 @@ def load_csv(path: str) -> list[dict]:
 
 def rows_to_series(rows: list[dict], label: str) -> Series:
     s = Series(label=label)
+    metric_pairs: dict = {}
     for row in rows:
         try:
-            br = float(row["bitrate_kbps"])
-        except (KeyError, ValueError):
+            br = float((row.get("bitrate_kbps") or "").strip())
+        except (ValueError, AttributeError):
             continue
         s.bitrates.append(br)
         for m in METRIC_META:
-            val = row.get(m, "").strip()
-            if val:
-                try:
-                    s.scores.setdefault(m, []).append(float(val))
-                except ValueError:
-                    pass
-    # sort by bitrate
-    order = sorted(range(len(s.bitrates)), key=lambda i: s.bitrates[i])
-    s.bitrates = [s.bitrates[i] for i in order]
-    for m in s.scores:
-        if len(s.scores[m]) == len(order):
-            s.scores[m] = [s.scores[m][i] for i in order]
+            val = (row.get(m) or "").strip()
+            if not val:
+                continue
+            try:
+                score = float(val)
+            except ValueError:
+                continue
+            metric_pairs.setdefault(m, []).append((br, score))
+
+    s.bitrates.sort()
+    for m, pairs in metric_pairs.items():
+        pairs.sort(key=lambda p: p[0])
+        s.bitrates_by_metric[m] = [b for b, _ in pairs]
+        s.scores[m] = [v for _, v in pairs]
     return s
 
 
@@ -119,8 +130,7 @@ def plot_single_series(series: Series, output_dir: str, log_scale: bool = True):
         ax = axes[row][col]
         _style_ax(ax)
         meta = METRIC_META[metric]
-        br = series.bitrates
-        sc = series.scores[metric]
+        br, sc = series.points(metric)
 
         ax.plot(br, sc, color=meta["color"], linewidth=2.2,
                 marker="o", markersize=6,
@@ -200,11 +210,12 @@ def plot_comparison(series_list: list[Series], output_dir: str, log_scale: bool 
             if metric not in s.scores:
                 continue
             color = CODEC_COLORS[i % len(CODEC_COLORS)]
-            ax.plot(s.bitrates, s.scores[metric],
+            br, sc = s.points(metric)
+            ax.plot(br, sc,
                     color=color, linewidth=2.0, marker="o", markersize=5,
                     markerfacecolor="white", markeredgecolor=color,
                     markeredgewidth=1.5, zorder=5, label=s.label)
-            all_scores.extend(s.scores[metric])
+            all_scores.extend(sc)
 
         if log_scale:
             ax.set_xscale("log")
@@ -246,17 +257,20 @@ def plot_bd_table(series_list: list[Series], output_dir: str):
         return
 
     def bd_rate(ref_br, ref_sc, tst_br, tst_sc):
-        """Approximate BD-rate (%) using log-domain cubic spline interpolation."""
-        from numpy.polynomial import polynomial as P
-        log_ref_br = np.log(ref_br)
-        log_tst_br = np.log(tst_br)
-        min_sc = max(min(ref_sc), min(tst_sc))
-        max_sc = min(max(ref_sc), max(tst_sc))
+        """Approximate BD-rate (%) via log-rate vs quality piecewise-linear interpolation."""
+        ref_order = np.argsort(ref_sc)
+        tst_order = np.argsort(tst_sc)
+        log_ref_br = np.log(np.asarray(ref_br, dtype=float)[ref_order])
+        log_tst_br = np.log(np.asarray(tst_br, dtype=float)[tst_order])
+        ref_sc_sorted = np.asarray(ref_sc, dtype=float)[ref_order]
+        tst_sc_sorted = np.asarray(tst_sc, dtype=float)[tst_order]
+        min_sc = max(ref_sc_sorted[0], tst_sc_sorted[0])
+        max_sc = min(ref_sc_sorted[-1], tst_sc_sorted[-1])
         if min_sc >= max_sc:
             return float("nan")
         sc_range = np.linspace(min_sc, max_sc, 100)
-        ref_fit = np.interp(sc_range, ref_sc, log_ref_br)
-        tst_fit = np.interp(sc_range, tst_sc, log_tst_br)
+        ref_fit = np.interp(sc_range, ref_sc_sorted, log_ref_br)
+        tst_fit = np.interp(sc_range, tst_sc_sorted, log_tst_br)
         avg = np.mean(tst_fit - ref_fit)
         return (np.exp(avg) - 1) * 100
 
@@ -269,10 +283,8 @@ def plot_bd_table(series_list: list[Series], output_dir: str):
         row = {"Codec": tst.label}
         for m in metrics_present:
             if m in ref.scores and m in tst.scores:
-                r = ref.scores[m]
-                t = tst.scores[m]
-                rb = ref.bitrates[:len(r)]
-                tb = tst.bitrates[:len(t)]
+                rb, r = ref.points(m)
+                tb, t = tst.points(m)
                 if len(rb) >= 2 and len(tb) >= 2:
                     bd = bd_rate(rb, r, tb, t)
                     row[m.upper()] = f"{bd:+.1f}%" if not np.isnan(bd) else "N/A"

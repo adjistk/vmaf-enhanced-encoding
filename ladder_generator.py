@@ -13,7 +13,7 @@ Architecture
               └── LadderGenerator
                       ├── Feature extraction per chunk (signalstats)
                       ├── RD surface prediction across resolutions × CRF values
-                      ├── Convex hull selection → Pareto-optimal rungs
+                      ├── Pareto frontier selection → optimal rungs
                       ├── Per-shot CRF assignments per rung
                       └── Manifest generation (HLS .m3u8, DASH .mpd)
 
@@ -24,7 +24,7 @@ Usage
       --model model.json \
       --output-dir ./ladder_output
 
-  # With explicit VMAF targets (overrides convex hull auto-selection)
+  # With explicit VMAF targets (overrides automatic frontier selection)
   python3 ladder_generator.py source.mov \
       --model model.json \
       --vmaf-targets 75 85 92 95 \
@@ -86,7 +86,9 @@ try:
         detect_boundaries_ffmpeg,
         detect_boundaries_pyscenedetect,
         get_keyframe_frames,
+        probe_bitrate,
         _auto_configure_metrics,
+        _safe_remove,
         _validate_hw_accel_support,
         resolve_ffmpeg_path,
         resolve_ffprobe_path,
@@ -116,6 +118,25 @@ RESOLUTION_PROFILES = {
     1440: (2560, 1440),
     2160: (3840, 2160),
 }
+
+
+def _rendition_dimensions(
+    target_height: int,
+    source_width: int,
+    source_height: int,
+) -> tuple:
+    """
+    Return (width, height) for a ladder rendition, preserving the source aspect
+    ratio (width rounded to an even pixel count) so non-16:9 sources are never
+    stretched.  16:9 sources still resolve to the standard profile dimensions.
+    """
+    if source_width > 0 and source_height > 0:
+        width = int(round((source_width * target_height / source_height) / 2.0)) * 2
+        width = max(2, width)
+        if target_height <= source_height:
+            width = min(width, source_width - (source_width % 2) or source_width)
+        return width, target_height
+    return RESOLUTION_PROFILES.get(target_height, (target_height * 16 // 9, target_height))
 
 # Default VMAF targets that define the ladder rungs.
 # These correspond roughly to: low / medium / good / excellent / premium.
@@ -169,6 +190,9 @@ class LadderResult:
     duration_s:    float  = 0.0
     chunk_count:   int    = 0
     generation_time_s: float = 0.0
+    # Runtime context reused by --encode (not serialised to ladder.json)
+    chunks:        list   = field(default_factory=list, repr=False)
+    color_meta:    dict   = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict:
         return {
@@ -210,6 +234,23 @@ class SurfacePoint:
     per_chunk_crfs:    dict = field(default_factory=dict)  # {chunk_index: crf}
 
 
+def _scale_rd_for_resolution(
+    vmaf_native: float,
+    rate_native: float,
+    scale: float,
+    si_norm: float,
+) -> tuple:
+    """Apply the resolution-scaling heuristic shared by surface and rung prediction."""
+    if scale < 1.0:
+        vmaf_delta = -12.0 * (1.0 - scale ** 2) * (0.5 + si_norm)
+        vmaf_scaled = max(0.0, min(100.0, vmaf_native + vmaf_delta))
+        rate_scaled = rate_native * (scale ** 1.5)
+    else:
+        vmaf_scaled = vmaf_native
+        rate_scaled = rate_native
+    return vmaf_scaled, rate_scaled
+
+
 def _predict_surface(
     chunks:         list,       # list[ChunkInfo]
     features:       list,       # list[dict] parallel to chunks
@@ -218,6 +259,7 @@ def _predict_surface(
     crf_range:      tuple = CRF_SCAN_RANGE,
     crf_step:       int   = CRF_SCAN_STEP,
     source_height:  int   = 1080,
+    source_width:   int   = 0,
 ) -> list:
     """
     Predict the full (resolution, CRF) → (VMAF, bitrate) surface for a title.
@@ -253,13 +295,14 @@ def _predict_surface(
         return surface
 
     for res_h in resolutions:
-        res_w, res_h_actual = RESOLUTION_PROFILES.get(res_h, (res_h * 16 // 9, res_h))
+        res_w, res_h_actual = _rendition_dimensions(res_h, source_width, source_height)
         scale = res_h_actual / source_height if source_height > 0 else 1.0
 
         for crf in crfs:
             chunk_vmaf    = []
             chunk_rates   = []
             chunk_crf_map = {}
+            valid_duration = 0.0
 
             for chunk, feats in zip(chunks, features):
                 # ── Predict at source resolution ──────────────────────────────
@@ -271,27 +314,20 @@ def _predict_surface(
 
                 # ── Apply resolution scaling heuristics ───────────────────────
                 si_norm = min(1.0, (feats.get("si") or 0) / 100.0)
-
-                if scale < 1.0:
-                    # Downscale: quality penalty from upscaling for display
-                    vmaf_delta = -12.0 * (1.0 - scale ** 2) * (0.5 + si_norm)
-                    vmaf_scaled = max(0.0, min(100.0, vmaf_native + vmaf_delta))
-                    # Bitrate credit from lower resolution
-                    rate_scaled = rate_native * (scale ** 1.5)
-                else:
-                    # Source resolution or upscale — no benefit from encoding higher
-                    vmaf_scaled = vmaf_native
-                    rate_scaled = rate_native
+                vmaf_scaled, rate_scaled = _scale_rd_for_resolution(
+                    vmaf_native, rate_native, scale, si_norm,
+                )
 
                 chunk_vmaf.append(vmaf_scaled * chunk.duration)
                 chunk_rates.append(rate_scaled * chunk.duration)
+                valid_duration += chunk.duration
                 chunk_crf_map[chunk.index] = crf
 
-            if not chunk_vmaf:
+            if not chunk_vmaf or valid_duration <= 0:
                 continue
 
-            mean_vmaf    = sum(chunk_vmaf)  / total_duration
-            mean_bitrate = sum(chunk_rates) / total_duration
+            mean_vmaf    = sum(chunk_vmaf)  / valid_duration
+            mean_bitrate = sum(chunk_rates) / valid_duration
 
             surface.append(SurfacePoint(
                 resolution_height = res_h_actual,
@@ -305,43 +341,89 @@ def _predict_surface(
     return surface
 
 
+def _predict_rung_stats(
+    chunks:            list,       # list[ChunkInfo]
+    features:          list,       # list[dict] parallel to chunks
+    model:             "RDCurveModel",
+    per_chunk_crfs:    dict,       # {chunk_index: crf}
+    resolution_height: int,
+    source_height:     int,
+) -> tuple:
+    """
+    Recompute predicted (VMAF, bitrate) for a rung from its actual per-shot
+    CRF assignments, using the same resolution-scaling heuristic as the
+    surface scan.  Returns (None, None) if no chunk could be predicted.
+    """
+    scale = resolution_height / source_height if source_height > 0 else 1.0
+    vmaf_sum = 0.0
+    rate_sum = 0.0
+    valid_duration = 0.0
+    for chunk, feats in zip(chunks, features):
+        crf = per_chunk_crfs.get(chunk.index)
+        if crf is None:
+            continue
+        vmaf_native = model.predict_vmaf(feats, crf)
+        rate_native = model.predict_rate_kbps(feats, crf)
+        if vmaf_native is None or rate_native is None:
+            continue
+        si_norm = min(1.0, (feats.get("si") or 0) / 100.0)
+        vmaf_scaled, rate_scaled = _scale_rd_for_resolution(
+            vmaf_native, rate_native, scale, si_norm,
+        )
+        vmaf_sum += vmaf_scaled * chunk.duration
+        rate_sum += rate_scaled * chunk.duration
+        valid_duration += chunk.duration
+    if valid_duration <= 0:
+        return None, None
+    return vmaf_sum / valid_duration, rate_sum / valid_duration
+
+
 # ──────────────────────────────────────────────────────────────────────────────
-# Convex Hull
+# Pareto Frontier
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _convex_hull_rd(surface: list) -> list:
     """
     Find the Pareto-optimal (bitrate, VMAF) frontier from the RD surface.
 
-    A point is on the convex hull if no other point has both higher VMAF
-    AND lower bitrate. This is the set of efficient operating points —
-    the only points worth considering for ladder rungs.
+    A point is on the frontier if no other point has both higher VMAF AND
+    lower-or-equal bitrate.  For equal bitrates only the highest-VMAF point
+    is kept, so dominated duplicates never survive.
 
-    Returns surface points on the hull, sorted by bitrate ascending.
+    Returns surface points on the frontier, sorted by bitrate ascending.
     """
     if not surface:
         return []
 
-    # Sort by bitrate ascending
-    pts = sorted(surface, key=lambda p: p.bitrate_kbps)
+    # Sort by bitrate ascending; for equal bitrate, higher VMAF first.
+    pts = sorted(surface, key=lambda p: (p.bitrate_kbps, -p.vmaf))
 
-    hull = []
-    max_vmaf_seen = -1.0
+    # Collapse points sharing the same bitrate to the single best-VMAF one.
+    dedup = []
     for pt in pts:
+        if dedup and abs(pt.bitrate_kbps - dedup[-1].bitrate_kbps) < 1e-9:
+            if pt.vmaf > dedup[-1].vmaf:
+                dedup[-1] = pt
+        else:
+            dedup.append(pt)
+
+    frontier = []
+    max_vmaf_seen = -1.0
+    for pt in dedup:
         if pt.vmaf > max_vmaf_seen:
-            hull.append(pt)
+            frontier.append(pt)
             max_vmaf_seen = pt.vmaf
 
-    return hull
+    return frontier
 
 
 def _select_rungs_from_hull(
-    hull:         list,         # convex hull points sorted by bitrate
+    hull:         list,         # Pareto frontier points sorted by bitrate
     vmaf_targets: list,         # list of float VMAF targets
 ) -> list:
     """
-    Select one hull point per VMAF target — the point on the hull that
-    most closely achieves each target quality level.
+    Select one frontier point per VMAF target — the lowest-bitrate point on
+    the frontier that achieves each target quality level.
 
     Returns a list of SurfacePoint, one per target, deduplicated.
     """
@@ -399,18 +481,17 @@ def _per_shot_crfs_for_rung(
     """
     scale = resolution_height / source_height if source_height > 0 else 1.0
 
-    # Adjust target VMAF upward to compensate for resolution downscale penalty,
-    # so the native-resolution prediction hits the display-quality target.
-    if scale < 1.0:
-        si_values = [f.get("si") or 0 for f in features]
-        mean_si_norm = min(1.0, (sum(si_values) / len(si_values)) / 100.0) if si_values else 0.5
-        vmaf_upward_adj = 12.0 * (1.0 - scale ** 2) * (0.5 + mean_si_norm)
-        adjusted_target = min(100.0, vmaf_target + vmaf_upward_adj)
-    else:
-        adjusted_target = vmaf_target
-
     assignments = {}
     for chunk, feats in zip(chunks, features):
+        # Adjust this shot's target VMAF upward to compensate for the
+        # resolution downscale penalty (per-shot SI, matching _predict_surface),
+        # so the display-quality target is met consistently across shots.
+        if scale < 1.0:
+            si_norm = min(1.0, (feats.get("si") or 0) / 100.0)
+            vmaf_upward_adj = 12.0 * (1.0 - scale ** 2) * (0.5 + si_norm)
+            adjusted_target = min(100.0, vmaf_target + vmaf_upward_adj)
+        else:
+            adjusted_target = vmaf_target
         crf = model.predict_crf(feats, adjusted_target, crf_range=crf_range)
         if crf is None:
             crf = crf_range[1]  # fallback: highest CRF in range
@@ -491,7 +572,7 @@ class LadderGenerator:
       2. Shot boundary detection (PySceneDetect or FFmpeg)
       3. Per-chunk content feature extraction (signalstats)
       4. RD surface prediction across resolutions × CRF values
-      5. Convex hull selection — Pareto-optimal operating points
+      5. Pareto frontier selection — optimal operating points
       6. Rung selection — one point per VMAF target
       7. Per-shot CRF assignment per rung
       8. Manifest generation (HLS + DASH)
@@ -643,21 +724,22 @@ class LadderGenerator:
             model         = self.model,
             resolutions   = resolutions,
             source_height = source_height,
+            source_width  = source_width,
         )
         log.info("  Surface has %d operating points", len(surface))
 
-        # ── 6. Convex hull selection ──────────────────────────────────────────
-        log.info("=== Convex Hull Selection ===")
+        # ── 6. Pareto frontier selection ──────────────────────────────────────
+        log.info("=== Pareto Frontier Selection ===")
         hull = _convex_hull_rd(surface)
-        log.info("  Convex hull: %d Pareto-optimal points", len(hull))
+        log.info("  Pareto frontier: %d operating points", len(hull))
 
         for pt in hull:
             log.info(
-                "  Hull point: %dp  CRF=%d  VMAF=%.1f  %.0f kbps",
+                "  Frontier point: %dp  CRF=%d  VMAF=%.1f  %.0f kbps",
                 pt.resolution_height, pt.crf, pt.vmaf, pt.bitrate_kbps,
             )
 
-        # ── 7. Rung selection from hull ───────────────────────────────────────
+        # ── 7. Rung selection from frontier ───────────────────────────────────
         log.info("=== Ladder Rung Selection ===")
         rung_selections = _select_rungs_from_hull(hull, vmaf_targets)
 
@@ -673,12 +755,25 @@ class LadderGenerator:
                 source_height     = source_height,
             )
 
+            # Predicted quality/rate must reflect the per-shot CRFs that will
+            # actually be encoded, not the uniform-CRF frontier point.
+            pred_vmaf, pred_rate = _predict_rung_stats(
+                chunks            = chunks,
+                features          = chunk_features,
+                model             = self.model,
+                per_chunk_crfs    = per_chunk,
+                resolution_height = hull_pt.resolution_height,
+                source_height     = source_height,
+            )
+            if pred_vmaf is None or pred_rate is None:
+                pred_vmaf, pred_rate = hull_pt.vmaf, hull_pt.bitrate_kbps
+
             rung = LadderRung(
                 resolution_height     = hull_pt.resolution_height,
                 resolution_width      = hull_pt.resolution_width,
                 vmaf_target           = vmaf_target,
-                predicted_vmaf        = hull_pt.vmaf,
-                predicted_bitrate_kbps= hull_pt.bitrate_kbps,
+                predicted_vmaf        = pred_vmaf,
+                predicted_bitrate_kbps= pred_rate,
                 per_chunk_crfs        = per_chunk,
             )
             rungs.append(rung)
@@ -702,6 +797,8 @@ class LadderGenerator:
             duration_s         = duration_s,
             chunk_count        = len(chunks),
             generation_time_s  = time.time() - t_start,
+            chunks             = chunks,
+            color_meta         = dict(meta),
         )
 
         # ── 8. Write outputs ──────────────────────────────────────────────────
@@ -733,9 +830,10 @@ def _write_hls_manifest(result: LadderResult, output_dir: str) -> str:
     Write a master HLS playlist (master.m3u8) referencing one media playlist
     per rung.
 
-    The media playlists are stub files — actual segment URLs depend on the
-    encoding run. Each rung gets a placeholder media playlist that can be
-    replaced with real segment URLs after encoding.
+    Before encoding, media playlists are placeholders.  Running --encode
+    replaces them with real fMP4 segment playlists and rewrites this master
+    playlist with actual measured bitrates.  Output is video-only (no audio
+    codec is advertised).
 
     HLS spec references:
       - EXT-X-STREAM-INF: BANDWIDTH, AVERAGE-BANDWIDTH, RESOLUTION, CODECS
@@ -748,8 +846,8 @@ def _write_hls_manifest(result: LadderResult, output_dir: str) -> str:
         avg_bw   = int(rung.predicted_bitrate_kbps * 1000)
         peak_bw  = int(avg_bw * 1.15)   # 15% headroom for VBR peaks
 
-        # Codec string follows the configured encoder and rendition resolution.
-        codecs = f"{_codec_string(result.encoding_codec, rung.resolution_height)},mp4a.40.2"
+        # Video-only output: do not advertise an audio codec that is not encoded.
+        codecs = _codec_string(result.encoding_codec, rung.resolution_height)
 
         lines.append(
             f'#EXT-X-STREAM-INF:BANDWIDTH={peak_bw},'
@@ -788,13 +886,14 @@ def _write_dash_manifest(result: LadderResult, output_dir: str) -> str:
     Write a DASH MPD (manifest.mpd) referencing one AdaptationSet with one
     Representation per rung.
 
-    Produces a stub MPD — segment URLs are placeholders to be replaced after
-    encoding. Structure follows ISO/IEC 23009-1 (MPEG-DASH) with CMAF segments.
+    Produces a stub MPD before encoding; running --encode replaces it with a
+    real playable MPD and fMP4 segments generated by FFmpeg's DASH muxer.
+    Structure follows ISO/IEC 23009-1 (MPEG-DASH) with CMAF segments.
     """
-    fps_int   = int(round(result.source_fps))
     fps_frac  = f"{result.source_fps:.3f}"
     duration  = result.duration_s
     dur_str   = f"PT{int(duration // 3600)}H{int((duration % 3600) // 60)}M{duration % 60:.3f}S"
+    seg_duration_ms = 6000   # 6 s nominal segments, timescale fixed at 1000
 
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -824,7 +923,7 @@ def _write_dash_manifest(result: LadderResult, output_dir: str) -> str:
             f'        <!-- Segments populated after encoding run -->',
             f'        <SegmentTemplate media="{rung.label}/seg-$Number$.m4s"',
             f'                         initialization="{rung.label}/init.mp4"',
-            f'                         startNumber="1" duration="{fps_int * 6}" timescale="{fps_int}"/>',
+            f'                         startNumber="1" duration="{seg_duration_ms}" timescale="1000"/>',
             f'      </Representation>',
         ]
 
@@ -897,6 +996,119 @@ def _extract_chunk_reference(cfg: "EvalConfig", chunk, out_path: str) -> bool:
     return True
 
 
+def _concat_rendition_chunks(
+    rung_label: str,
+    rung_dir: str,
+    chunk_paths: list,
+    out_path: str,
+    ffmpeg_path: str,
+) -> bool:
+    """Concatenate one rung's encoded chunks into a full rendition MP4."""
+    manifest = os.path.join(rung_dir, "concat_list.txt")
+    with open(manifest, "w") as f:
+        for p in chunk_paths:
+            f.write("file '%s'\n" % os.path.abspath(p).replace("\\", "/"))
+    cmd = [
+        ffmpeg_path, "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", manifest,
+        "-c", "copy",
+        out_path,
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        log.error("[%s] Rendition concat failed:\n%s", rung_label, r.stderr[-1500:])
+        return False
+    return True
+
+
+def _package_rung_hls(ffmpeg_path: str, rung_dir: str) -> bool:
+    """Segment one rung's rendition.mp4 into a real fMP4 HLS media playlist."""
+    import glob as _glob
+    for stale in _glob.glob(os.path.join(rung_dir, "seg_*.m4s")):
+        _safe_remove(stale)
+    _safe_remove(os.path.join(rung_dir, "init.mp4"))
+
+    cmd = [
+        ffmpeg_path, "-y",
+        "-i", "rendition.mp4",
+        "-c", "copy", "-an",
+        "-f", "hls",
+        "-hls_time", "6",
+        "-hls_playlist_type", "vod",
+        "-hls_segment_type", "fmp4",
+        "-hls_fmp4_init_filename", "init.mp4",
+        "-hls_segment_filename", "seg_%05d.m4s",
+        "-hls_flags", "independent_segments",
+        "media.m3u8",
+    ]
+    r = subprocess.run(cmd, cwd=rung_dir, capture_output=True, text=True)
+    if r.returncode != 0:
+        log.error("HLS packaging failed for %s:\n%s", rung_dir, r.stderr[-1500:])
+        return False
+    return True
+
+
+def _write_encoded_hls_master(
+    result: LadderResult,
+    output_dir: str,
+    rungs: list,
+    bitrate_by_label: dict,
+) -> str:
+    """Write a video-only HLS master playlist for the packaged renditions."""
+    lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS", ""]
+    for rung in rungs:
+        avg_kbps = bitrate_by_label.get(rung.label, rung.predicted_bitrate_kbps)
+        avg_bw = int(round(avg_kbps * 1000))
+        peak_bw = int(avg_bw * 1.15)
+        codecs = _codec_string(result.encoding_codec, rung.resolution_height)
+        lines.append(
+            f'#EXT-X-STREAM-INF:BANDWIDTH={peak_bw},'
+            f'AVERAGE-BANDWIDTH={avg_bw},'
+            f'RESOLUTION={rung.resolution_str},'
+            f'CODECS="{codecs}",'
+            f'FRAME-RATE={result.source_fps:.3f},'
+            f'VIDEO-RANGE={result.video_range}'
+        )
+        lines.append(f"{rung.label}/media.m3u8")
+        lines.append("")
+    master_path = os.path.join(output_dir, "master.m3u8")
+    with open(master_path, "w") as f:
+        f.write("\n".join(lines))
+    return master_path
+
+
+def _package_dash_manifest(
+    ffmpeg_path: str,
+    output_dir: str,
+    rungs: list,
+) -> str:
+    """Generate a real playable DASH MPD + fMP4 segments from the renditions."""
+    import glob as _glob
+    for pattern in ("init-stream*.m4s", "chunk-stream*.m4s"):
+        for stale in _glob.glob(os.path.join(output_dir, pattern)):
+            _safe_remove(stale)
+
+    cmd = [ffmpeg_path, "-y"]
+    for rung in rungs:
+        cmd += ["-i", f"{rung.label}/rendition.mp4"]
+    for i in range(len(rungs)):
+        cmd += ["-map", f"{i}:v:0"]
+    streams = ",".join(str(i) for i in range(len(rungs)))
+    cmd += [
+        "-c", "copy", "-an",
+        "-f", "dash",
+        "-seg_duration", "6",
+        "-adaptation_sets", f"id=0,streams={streams}",
+        "manifest.mpd",
+    ]
+    r = subprocess.run(cmd, cwd=output_dir, capture_output=True, text=True)
+    if r.returncode != 0:
+        log.error("DASH packaging failed:\n%s", r.stderr[-1500:])
+        return ""
+    return os.path.join(output_dir, "manifest.mpd")
+
+
 def _encode_ladder_renditions(
     result:     LadderResult,
     output_dir: str,
@@ -916,14 +1128,21 @@ def _encode_ladder_renditions(
 
     Output structure:
         output_dir/
+            master.m3u8            (rewritten to match real packaged rungs)
+            manifest.mpd           (rewritten with real DASH segments)
+            chunk-streamN-*.m4s    (DASH segments)
+            init-streamN.m4s       (DASH init segments)
             {rung_label}/
                 chunk_0000.mp4
                 chunk_0001.mp4
                 ...
                 vmaf_0000.json
                 vmaf_0001.json
+                rendition.mp4
+                init.mp4
+                seg_00000.m4s
                 ...
-                media.m3u8  (stub written during manifest generation)
+                media.m3u8         (real fMP4 HLS media playlist)
     """
     cfg = EvalConfig(reference=result.source_path)
     cfg.ffmpeg_path  = args.ffmpeg_path
@@ -936,17 +1155,21 @@ def _encode_ladder_renditions(
     cfg.vmaf_cuda_jobs  = max(1, int(getattr(args, "vmaf_cuda_jobs", 1) or 1))
     cfg.parallel_jobs = max(1, int(getattr(args, "jobs", 1) or 1))
     _validate_hw_accel_support(cfg.codec, cfg.hw_accel)
-    cfg.color_meta   = probe_color_metadata(cfg)
+    if result.color_meta:
+        cfg.color_meta = dict(result.color_meta)
+    else:
+        cfg.color_meta = probe_color_metadata(cfg)
     _auto_configure_metrics(cfg)
 
-    # Rebuild chunks to get ChunkInfo objects with timing
+    # Reuse the chunks produced during generate() — no second shot detection pass.
     do_cfg = DynamicOptimizerConfig(
         scene_threshold    = args.scene_threshold,
         min_chunk_duration = args.min_chunk_duration,
         detector           = args.detector,
         chunk_dir          = os.path.join(output_dir, "chunks"),
     )
-    chunks = _prepare_chunks(cfg, do_cfg)
+    os.makedirs(do_cfg.chunk_dir, exist_ok=True)
+    chunks = result.chunks if result.chunks else _prepare_chunks(cfg, do_cfg)
 
     log.info(
         "Encoding %d rungs × %d chunks = %d total encodes "
@@ -1028,6 +1251,78 @@ def _encode_ladder_renditions(
                 f"{vmaf:.2f}" if vmaf is not None else "—",
                 br,
             )
+
+    # ── Package playable HLS + DASH manifests ────────────────────────────────
+    rung_chunk_paths = {rung.label: [] for rung in result.rungs}
+    rung_complete = {rung.label: True for rung in result.rungs}
+    for chunk_idx in range(len(chunks)):
+        entry = results_by_chunk.get(chunk_idx)
+        if entry is None:
+            for rung in result.rungs:
+                rung_complete[rung.label] = False
+            continue
+        lanes, outcomes = entry
+        for lane, rung in zip(lanes, result.rungs):
+            outcome = outcomes.get(lane.output_path, {})
+            ok = (
+                bool(outcome.get("encode_ok"))
+                and os.path.exists(lane.output_path)
+                and os.path.getsize(lane.output_path) > 0
+            )
+            if ok:
+                rung_chunk_paths[rung.label].append((chunk_idx, lane.output_path))
+            else:
+                rung_complete[rung.label] = False
+
+    complete_rungs = []
+    bitrate_by_label = {}
+    for rung in result.rungs:
+        rung_dir = os.path.join(output_dir, rung.label)
+        if not rung_complete.get(rung.label, False):
+            log.error(
+                "Skipping rendition %s: one or more chunks failed to encode.",
+                rung.label,
+            )
+            continue
+        entries = sorted(rung_chunk_paths[rung.label], key=lambda t: t[0])
+        if len(entries) != len(chunks):
+            log.error(
+                "Skipping rendition %s: only %d/%d chunks available.",
+                rung.label, len(entries), len(chunks),
+            )
+            continue
+        rendition_path = os.path.join(rung_dir, "rendition.mp4")
+        if not _concat_rendition_chunks(
+            rung.label, rung_dir, [p for _, p in entries],
+            rendition_path, cfg.ffmpeg_path,
+        ):
+            continue
+        if not _package_rung_hls(cfg.ffmpeg_path, rung_dir):
+            continue
+        br = probe_bitrate(cfg, rendition_path)
+        if not br or br <= 0:
+            br = rung.predicted_bitrate_kbps
+        bitrate_by_label[rung.label] = br
+        complete_rungs.append(rung)
+        log.info("  Packaged %s → %s  (%.0f kbps)", rung.label, rendition_path, br)
+
+    if complete_rungs:
+        master = _write_encoded_hls_master(
+            result, output_dir, complete_rungs, bitrate_by_label,
+        )
+        log.info("HLS master manifest → %s", master)
+        mpd = _package_dash_manifest(cfg.ffmpeg_path, output_dir, complete_rungs)
+        if mpd:
+            log.info("DASH manifest → %s", mpd)
+        if len(complete_rungs) < len(result.rungs):
+            log.warning(
+                "Packaged %d/%d rungs into final manifests (incomplete rungs skipped).",
+                len(complete_rungs), len(result.rungs),
+            )
+    else:
+        log.error(
+            "No complete rungs — final HLS/DASH manifests were not updated."
+        )
 
     log.info("=== Ladder encoding complete ===")
 
