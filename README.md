@@ -1,181 +1,181 @@
 # vmaf-enhanced-encoding
 
-A content-aware video encoding optimizer built in Python. Takes a source video, detects shot boundaries, runs a per-shot CRF sweep with VMAF quality measurement, selects optimal encoding parameters for each scene, and trains a learned rate-distortion model that predicts optimal CRF from content complexity features — without trial encodes.
+一个用 Python 构建的内容感知视频编码优化器。它接收源视频，检测镜头边界，对每个镜头执行带 VMAF 质量测量的 CRF 扫描，为每个场景选择最优编码参数，并训练一个学习型率失真（RD）模型，根据内容复杂度特征预测最优 CRF —— 无需反复试编码。
 
-Built to explore the architecture Netflix and others use for per-title and per-shot adaptive encoding, implemented from first principles.
+本项目从零实现，旨在探索 Netflix 及其他公司用于逐标题（per-title）和逐镜头（per-shot）自适应编码的架构。
 
 ---
 
-## What It Does
+## 功能概述
 
-Standard video encoding applies a fixed bitrate or CRF uniformly across an entire title. This wastes bits on easy scenes and starves hard ones. The approach here adapts encoding parameters per shot:
+标准视频编码会对整部片子统一使用固定的码率或 CRF。这会在简单场景上浪费码率，而在复杂场景上又分配不足。本项目按镜头调整编码参数：
 
 ```
-Source video
+源视频
     │
-    ├── PySceneDetect → shot boundaries
+    ├── PySceneDetect → 镜头边界
     │
-    └── Per-chunk oracle sweep  [video_quality_pipeline.py]
-            ├── Multi-lane CRF sweep (parallel encoders, single decode pass)
-            ├── In-loop VMAF measurement per lane (no separate pass)
-            │     (HDR: PQ→linear→BT.709 normalisation)
-            ├── Optimal CRF selection (first to exceed VMAF target)
-            └── Final encode at optimal parameters
+    └── 逐分块 Oracle 扫描  [video_quality_pipeline.py]
+            ├── 多路 CRF 扫描（并行编码器，单次解码）
+            ├── 每个 lane 的环内 VMAF 测量（无需单独测量）
+            │     （HDR：PQ→线性→BT.709 归一化）
+            ├── 最优 CRF 选择（首个超过 VMAF 目标的值）
+            └── 按最优参数进行最终编码
                     │
-                    ├── Assembled output video
-                    ├── Per-chunk results CSV
-                    ├── Training records (JSONL)
-                    └── Run manifest (provenance)
+                    ├── 拼接后的输出视频
+                    ├── 逐分块结果 CSV
+                    ├── 训练记录（JSONL）
+                    └── 运行清单（来源追溯）
 
-Training records (accumulated across titles)
+训练记录（跨多个标题累积）
     │
     └── RDCurveModel.fit()
-            ├── Fits RD curves per chunk
-            ├── Extracts content features (SI, TI, luma, luma range)
-            └── OLS regression: features → curve parameters
+            ├── 为每个分块拟合 RD 曲线
+            ├── 提取内容特征（SI、TI、亮度、亮度范围）
+            └── OLS 回归：特征 → 曲线参数
                     │
-                    └── Inference: predict optimal CRF in seconds
-                            (replaces hours of trial encodes)
+                    └── 推理：在几秒内预测最优 CRF
+                            （替代数小时的试编码）
                                     │
                                     └── LadderGenerator  [ladder_generator.py]
-                                            ├── RD surface prediction
-                                            │     (resolutions × CRF values)
-                                            ├── Convex hull → Pareto-optimal rungs
-                                            ├── Per-shot CRF per rung
+                                            ├── RD 曲面预测
+                                            │     （分辨率 × CRF 值）
+                                            ├── 凸包 → 帕累托最优档位
+                                            ├── 每个档位的逐镜头 CRF
                                             ├── HLS master.m3u8
                                             ├── DASH manifest.mpd
-                                            └── --encode: multi-lane encode
-                                                  all rungs × all chunks
+                                            └── --encode：多路编码
+                                                  所有档位 × 所有分块
 ```
 
-**Four operating modes:**
+**四种运行模式：**
 
-**Standard pipeline** — encode at multiple bitrates or CRF values across the full source, measure VMAF/PSNR/SSIM at each point, produce rate-distortion curves and CSV.
+**标准流水线** — 对整个源视频在多个码率或 CRF 值下编码，测量每个点的 VMAF/PSNR/SSIM，生成率失真曲线和 CSV。
 
-**Dynamic Optimizer (oracle mode)** — per-shot CRF sweep with optimal selection using multi-lane parallel encoding and in-loop VMAF. Generates training data for the learned controller.
+**Dynamic Optimizer（Oracle 模式）** — 逐镜头 CRF 扫描并通过多路并行编码和环内 VMAF 选择最优参数。为学习控制器生成训练数据。
 
-**Learned Controller** — uses a trained `RDCurveModel` to predict optimal CRF from content features without a full sweep. Includes `TitleBudgetAllocator` using Lagrange optimization for bitrate budget distribution across chunks.
+**学习控制器** — 使用训练好的 `RDCurveModel` 根据内容特征预测最优 CRF，无需完整扫描。包含基于拉格朗日优化的 `TitleBudgetAllocator`，用于在分块之间分配标题级码率预算。
 
-**Ladder Generator** — generates a content-adaptive ABR bitrate ladder from a trained model. Predicts the full RD surface across resolutions and CRF values, finds the Pareto-optimal operating points via convex hull analysis, and produces HLS and DASH manifests. Optional `--encode` flag runs all renditions using multi-lane parallel encoding.
+**码率阶梯生成器** — 从训练好的模型生成内容自适应 ABR 码率阶梯。预测所有分辨率与 CRF 值组合的完整 RD 曲面，通过凸包分析找到帕累托最优工作点，并生成 HLS 和 DASH 清单。可选的 `--encode` 标志会使用多路并行编码对全部 rendition 进行编码。
 
 ---
 
-## Key Engineering
+## 关键工程实现
 
-### Per-Shot Optimization
+### 逐镜头优化
 
-The fundamental insight is that encoding difficulty is not uniform across a title. A static interview scene can hit VMAF 93 at CRF 26. An LED wall or crowd scene may not reach VMAF 93 even at CRF 16. Applying a uniform encode to both wastes bits on the interview and delivers inadequate quality on the complex scene.
+核心洞察是：编码难度在整部片子中并不均匀。一个静态访谈场景在 CRF 26 时就能达到 VMAF 93。而 LED 屏或人群场景即使在 CRF 16 时也可能达不到 VMAF 93。对两者使用统一编码参数，会在访谈场景上浪费码率，同时在复杂场景上质量不足。
 
-PySceneDetect identifies shot boundaries. Each chunk gets an independent CRF sweep with VMAF measurement. The optimal CRF — the lowest bitrate that meets the quality target — is selected per chunk. The encoder context system provides pre-roll frames before each chunk boundary so the encoder's rate control isn't cold at every cut.
+PySceneDetect 识别镜头边界。每个分块都会独立执行 CRF 扫描并测量 VMAF。系统为每个分块选择满足质量目标的最低码率对应的最优 CRF。编码器上下文系统会在每个分块边界前提供预卷（pre-roll）帧，避免编码器在每个切点处冷启动。
 
-### HDR VMAF Normalisation
+### HDR VMAF 归一化
 
-Two approaches exist for measuring VMAF on HDR content:
+在 HDR 内容上测量 VMAF 有两种方法：
 
-**1. HDR-specific VMAF models** — Netflix has developed VMAF models trained on HDR content that operate natively in the PQ domain. The `vmaf_4k_v0.6.1` model included with libvmaf provides improved 4K accuracy but is still fundamentally an SDR-trained model. Netflix's dedicated HDR VMAF model, which scores directly against PQ-encoded references without tone mapping, is used internally but is not part of the standard public libvmaf distribution.
+**1. HDR 专用 VMAF 模型** — Netflix 开发了基于 HDR 内容训练、可直接在 PQ 域工作的 VMAF 模型。libvmaf 附带的 `vmaf_4k_v0.6.1` 模型提高了 4K 精度，但本质上仍是基于 SDR 训练的模型。Netflix 内部使用的专用 HDR VMAF 模型可直接对照 PQ 编码的参考进行评分而无需色调映射，但它不属于标准公开发布的 libvmaf。
 
-**2. PQ→BT.709 normalisation (this pipeline)** — the most widely accessible approach given current libvmaf distributions. Tone-maps the source and encoded files from PQ to a display-referred BT.709 signal before running the standard VMAF model:
+**2. PQ→BT.709 归一化（本流水线）** — 在现有 libvmaf 发行版条件下最容易获得的方案。在运行标准 VMAF 模型之前，先将源视频和编码文件从 PQ 色调映射到显示参考的 BT.709 信号：
 
 ```
-Source TRC: smpte2084 (PQ) detected
-→ FFmpeg filter: zscale=transfer=linear:npl=203,format=yuv444p10le,
-                 zscale=transfer=bt709,format=yuv420p
-→ VMAF runs on tone-mapped BT.709 signal
-→ Scores are perceptually meaningful and internally consistent
+检测到源 TRC：smpte2084（PQ）
+→ FFmpeg 滤镜：zscale=transfer=linear:npl=203,format=yuv444p10le,
+               zscale=transfer=bt709,format=yuv420p
+→ 在色调映射后的 BT.709 信号上运行 VMAF
+→ 分数具有感知意义且内部一致
 ```
 
-The normalisation approach produces scores that are reliable for comparing encodes against each other on the same source but are not directly comparable to SDR VMAF scores — a 93 VMAF on normalised HDR content and a 93 VMAF on native SDR content are not equivalent. The run manifest records which approach was used so results are never ambiguously interpreted.
+这种归一化方法产生的分数，用于比较同一源视频的不同编码时是可靠的，但不能与 SDR VMAF 分数直接比较 —— 归一化 HDR 内容上的 VMAF 93 与原生 SDR 内容上的 VMAF 93 并不等价。运行清单会记录使用了哪种方法，以免结果被歧义地解读。
 
-The pipeline auto-detects HDR via `color_transfer` metadata (`smpte2084`, `arib-std-b67`) and enables normalisation automatically. HDR normalisation propagates explicitly through the per-chunk processing pipeline — stream-copy chunk files often lose `color_trc` metadata, which would cause the re-probe in `_auto_configure_metrics` to silently disable normalisation mid-run. This was a diagnosed and fixed production bug.
+流水线通过 `color_transfer` 元数据（`smpte2084`、`arib-std-b67`）自动检测 HDR 并启用归一化。HDR 归一化设置会显式传递到逐分块处理流程中 —— 流拷贝的分块文件常常会丢失 `color_trc` 元数据，导致 `_auto_configure_metrics` 中的重新探测在运行中途静默关闭归一化。这是一个已被诊断并修复的生产环境 bug。
 
-### Content Feature Extraction
+### 内容特征提取
 
-Per-chunk content features are extracted using FFmpeg `signalstats` filter with `metadata=mode=print` output (required for FFmpeg 7+, which moved per-frame stats from stderr to the metadata side-data mechanism):
+逐分块内容特征通过 FFmpeg 的 `signalstats` 滤镜配合 `metadata=mode=print` 输出提取（FFmpeg 7+ 需要这种方式，因为逐帧统计从 stderr 迁移到了元数据 side-data 机制）：
 
-| Feature | Description | Signal |
+| 特征 | 描述 | 信号含义 |
 |---|---|---|
-| SI (Spatial Information) | Mean Sobel edge magnitude on luma | Structural complexity |
-| TI (Temporal Information) | Mean inter-frame luma difference | Motion complexity |
-| Mean luma | Average frame brightness | Lighting characteristics |
-| Luma range | Max − min brightness per frame | Contrast / HDR range |
+| SI（Spatial Information） | 亮度通道上的 Sobel 边缘幅度均值 | 结构复杂度 |
+| TI（Temporal Information） | 帧间亮度差的均值 | 运动复杂度 |
+| 平均亮度 | 帧亮度平均值 | 照明特性 |
+| 亮度范围 | 每帧最大亮度 − 最小亮度 | 对比度 / HDR 范围 |
 
-These features feed the `RDCurveModel` regression — the model learns to predict the shape of the RD curve for new content from these four numbers, enabling fast inference without trial encodes.
+这些特征被送入 `RDCurveModel` 回归 —— 模型从这四个数值中学习预测新内容的 RD 曲线形状，从而实现无需试编码的快速推理。
 
-### Multi-Lane Parallel Encoding with In-Loop VMAF
+### 多路并行编码与环内 VMAF
 
-Meta's March 2026 engineering post describes two features now upstream in FFmpeg 8.0 that were previously only in their internal fork, both implemented in this pipeline:
+Meta 在 2026 年 3 月的工程博客中描述了两个已经进入 FFmpeg 8.0 上游的特性，此前它们只存在于内部 fork 中，本流水线实现了这两项特性：
 
-**Multi-lane parallel encoding** — rather than encoding each CRF variant sequentially, a single FFmpeg filter graph fans out from one decode pass to N parallel encoder instances. For a 7-point CRF sweep this reduces total decode overhead by roughly 7×.
-
-```
-Input → split=7 ─┬─ encoder[CRF 16] → output_crf16.mp4
-                 ├─ encoder[CRF 18] → output_crf18.mp4
-                 ├─ encoder[CRF 20] → output_crf20.mp4
-                 ├─ encoder[CRF 22] → output_crf22.mp4
-                 ├─ encoder[CRF 24] → output_crf24.mp4
-                 ├─ encoder[CRF 26] → output_crf26.mp4
-                 └─ encoder[CRF 28] → output_crf28.mp4
-```
-
-**In-loop VMAF measurement** — a decoder is inserted after each encoder lane and its output compared against the pre-encode reference frames. VMAF scores are produced per lane as a byproduct of the encode, eliminating the separate measurement pass entirely. For a 7-CRF sweep this replaces 14 FFmpeg invocations (7 encodes + 7 VMAF passes) with a single command.
+**多路并行编码** — 不再按顺序逐个编码 CRF 变体，而是由单个 FFmpeg 滤镜图从一次解码分发到 N 个并行编码器实例。对于 7 点 CRF 扫描，这大约将总解码开销降低 7 倍。
 
 ```
-Input → split=14 ─┬─ encoder[CRF 16] ─┬─ output_crf16.mp4
-                  │                    └─ decode → [dist][ref] → libvmaf → vmaf_crf16.json
-                  ├─ encoder[CRF 18] ─┬─ output_crf18.mp4
-                  │                   └─ decode → [dist][ref] → libvmaf → vmaf_crf18.json
-                  └─ ...
+输入 → split=7 ─┬─ 编码器[CRF 16] → output_crf16.mp4
+                ├─ 编码器[CRF 18] → output_crf18.mp4
+                ├─ 编码器[CRF 20] → output_crf20.mp4
+                ├─ 编码器[CRF 22] → output_crf22.mp4
+                ├─ 编码器[CRF 24] → output_crf24.mp4
+                ├─ 编码器[CRF 26] → output_crf26.mp4
+                └─ 编码器[CRF 28] → output_crf28.mp4
 ```
 
-For HDR sources the PQ→linear→BT.709 normalisation chain is applied inline to both the decoded distorted output and the reference branch before libvmaf, matching the existing HDR measurement behaviour exactly. Requires FFmpeg 7.0+ with the `enc` filter; builds without it fall back gracefully to multi-lane encode + sequential VMAF passes. The same multi-lane encoder drives the standard sweep, the dynamic optimizer's per-chunk sweep, and ladder `--encode`.
+**环内 VMAF 测量** — 在每个编码器 lane 之后插入一个解码器，并将其输出与编码前的参考帧比较。VMAF 分数作为编码的副产品逐 lane 产生，完全消除了单独的测量过程。对于 7 点 CRF 扫描，这将 14 次 FFmpeg 调用（7 次编码 + 7 次 VMAF 测量）替换为单条命令。
 
-The `LaneSpec` dataclass provides the interface between oracle sweep logic and the encoder — CRF or bitrate, output path, optional VMAF log path, optional resolution override. All existing helper functions for quality flags, presets, pixel formats, and colour metadata are reused.
+```
+输入 → split=14 ─┬─ 编码器[CRF 16] ─┬─ output_crf16.mp4
+                 │                   └─ 解码 → [dist][ref] → libvmaf → vmaf_crf16.json
+                 ├─ 编码器[CRF 18] ─┬─ output_crf18.mp4
+                 │                  └─ 解码 → [dist][ref] → libvmaf → vmaf_crf18.json
+                 └─ ...
+```
 
-### Content-Adaptive Bitrate Ladder
+对于 HDR 源，在进入 libvmaf 之前会对解码后的失真输出和参考分支同时内联应用 PQ→线性→BT.709 归一化链，与现有 HDR 测量行为完全一致。该功能需要 FFmpeg 7.0+ 且包含 `enc` 滤镜；如果构建版本不包含该滤镜，则会优雅降级为多路编码 + 顺序 VMAF 测量。同一套多路编码器驱动标准扫描、Dynamic Optimizer 的逐分块扫描以及阶梯生成器的 `--encode`。
 
-`ladder_generator.py` generates a per-title ABR ladder from a trained `RDCurveModel`:
+`LaneSpec` dataclass 提供 Oracle 扫描逻辑与编码器之间的接口 —— 包含 CRF 或码率、输出路径、可选的 VMAF 日志路径、可选的分辨率覆盖。所有现有的质量参数、预设、像素格式和色彩元数据辅助函数均被复用。
 
-**RD surface prediction** — predicts the full (resolution, CRF) → (VMAF, bitrate) surface across all requested rendition resolutions and CRF values. Resolution scaling uses a content-aware heuristic: complex content (high SI) degrades more when downscaled than simple content, and lower resolution encoders receive a bitrate credit proportional to `scale^1.5`.
+### 内容自适应码率阶梯
 
-**Convex hull selection** — finds the Pareto-optimal frontier of the RD surface — the set of operating points where no other point delivers higher VMAF at lower bitrate. These are the only operating points worth considering as ladder rungs.
+`ladder_generator.py` 从训练好的 `RDCurveModel` 生成逐标题 ABR 阶梯：
 
-**Per-shot CRF per rung** — each rung uses per-shot CRF assignments from the RDCurveModel rather than a fixed CRF. Within rung 4 (720p, VMAF 85 target), an easy interview shot might use CRF 26 while a crowd scene uses CRF 18 — both targeting consistent perceptual quality rather than constant bitrate.
+**RD 曲面预测** — 在所有请求的 rendition 分辨率和 CRF 值上预测完整的（分辨率, CRF）→（VMAF, 码率）曲面。分辨率缩放使用内容感知启发式：复杂内容（高 SI）在降分辨率时质量下降比简单内容更多，而低分辨率编码器获得与 `scale^1.5` 成比例的码率优惠。
 
-**Manifest generation** — produces a standards-compliant HLS `master.m3u8` with correct `BANDWIDTH`, `AVERAGE-BANDWIDTH`, `RESOLUTION`, and `CODECS` attributes, and a DASH `manifest.mpd` with `AdaptationSet` / `Representation` structure per rung.
+**凸包选择** — 找到 RD 曲面的帕累托最优前沿 —— 即不存在其他工作点能以更低码率提供更高 VMAF 的工作点集合。这些是唯一值得作为阶梯档位考虑的工作点。
 
-**Multi-lane ladder encoding** — the `--encode` flag encodes all renditions using `encode_multilane_with_vmaf()`. Each chunk is encoded across all rungs simultaneously in one FFmpeg invocation, with VMAF measured inline per rung.
+**每个档位的逐镜头 CRF** — 每个档位使用来自 RDCurveModel 的逐镜头 CRF 分配，而非固定 CRF。在第 4 档（720p，目标 VMAF 85）内，简单的访谈镜头可能使用 CRF 26，而人群场景使用 CRF 18 —— 两者针对一致的感知质量，而非恒定码率。
 
-The `RDCurveModel` fits two parametric curves to each chunk's oracle sweep data:
-- VMAF as a function of CRF
-- log(bitrate) as a function of CRF
+**清单生成** — 生成符合标准的 HLS `master.m3u8`，带有正确的 `BANDWIDTH`、`AVERAGE-BANDWIDTH`、`RESOLUTION` 和 `CODECS` 属性；以及 DASH `manifest.mpd`，每个档位对应一个 `AdaptationSet` / `Representation` 结构。
 
-OLS regression maps the feature vector `[SI, TI, mean_luma, luma_range, duration]` to the curve parameters. At inference time, the model receives content features and solves for the CRF that produces the target VMAF.
+**多路阶梯编码** — `--encode` 标志使用 `encode_multilane_with_vmaf()` 对所有 rendition 进行编码。每个分块在单次 FFmpeg 调用中跨所有档位同时编码，并逐档位测量 VMAF。
 
-The `TitleBudgetAllocator` uses Lagrange multiplier optimization to distribute a title-level bitrate budget across chunks to maximize aggregate VMAF — spending more bits where the content needs them.
+`RDCurveModel` 为每个分块的 Oracle 扫描数据拟合两条参数曲线：
+- VMAF 关于 CRF 的函数
+- log(码率) 关于 CRF 的函数
 
-### Run Manifest
+OLS 回归将特征向量 `[SI, TI, mean_luma, luma_range, duration]` 映射到曲线参数。在推理时，模型接收内容特征并求解能产生目标 VMAF 的 CRF。
 
-Every pipeline run writes `run_manifest.json` to the output directory capturing:
-- Exact command line
-- Source technical metadata (resolution, fps, codec, color TRC, HDR metadata)
-- HDR normalisation decision and reason
-- Tool versions (FFmpeg, libvmaf build string)
-- Git hash of the pipeline
-- Per-chunk quality summary
-- Quality warnings (VMAF < 40, bitrate > 50 Mbps)
+`TitleBudgetAllocator` 使用拉格朗日乘子优化，在分块之间分配标题级码率预算，以最大化整体 VMAF —— 将更多码率花在更需要的内容上。
 
-This is directly analogous to PREMIS event records in archival preservation — full provenance for every encoding decision.
+### 运行清单
 
-### Source Validation
+每次流水线运行都会在输出目录写入 `run_manifest.json`，记录：
+- 完整命令行
+- 源技术元数据（分辨率、fps、编解码器、色彩 TRC、HDR 元数据）
+- HDR 归一化决策及原因
+- 工具版本（FFmpeg、libvmaf 构建字符串）
+- 流水线的 Git 哈希
+- 逐分块质量摘要
+- 质量告警（VMAF < 40、码率 > 50 Mbps）
 
-Pre-flight validation runs automatically before any processing:
-- File accessibility and video stream presence
-- Duration adequacy (< 60s warns)
-- Resolution adequacy (< 720p warns)
-- Codec/bitrate analysis — detects delivery encodes masquerading as masters (H.264 < 30 Mbps triggers a warning; ProRes/DNxHD pass silently)
-- HDR metadata completeness check
+这直接类比于档案保存领域的 PREMIS 事件记录 —— 为每个编码决策提供完整的来源追溯。
 
-Use `--validate` to run validation only without encoding:
+### 源文件校验
+
+任何处理开始前都会自动执行预检校验：
+- 文件可访问性和视频流存在性
+- 时长是否足够（< 60 秒会告警）
+- 分辨率是否足够（< 720p 会告警）
+- 编解码器/码率分析 —— 检测伪装成母版的交付编码（H.264 < 30 Mbps 会触发告警；ProRes/DNxHD 静默通过）
+- HDR 元数据完整性检查
+
+使用 `--validate` 只运行校验而不编码：
 
 ```bash
 python3 video_quality_pipeline.py source.mov --validate
@@ -183,7 +183,7 @@ python3 video_quality_pipeline.py source.mov --validate
 
 ---
 
-## Installation
+## 安装
 
 ```bash
 git clone https://github.com/alexkroh/vmaf-enhanced-encoding.git
@@ -191,18 +191,18 @@ cd vmaf-enhanced-encoding
 pip install -r requirements.txt
 ```
 
-**Required:**
+**必需：**
 - Python 3.10+
-- FFmpeg with libvmaf (`brew install ffmpeg-full` on macOS, or build from source with `--enable-libvmaf`)
-- libvmaf 2.x or 3.x
-- Python packages from `requirements.txt`: `numpy`, `matplotlib`, `scenedetect` + `opencv-python`
-  (PySceneDetect and OpenCV are optional at runtime — the pipeline falls back to FFmpeg
-  shot detection and skips RD plots if they are missing)
+- 包含 libvmaf 的 FFmpeg（macOS 上使用 `brew install ffmpeg-full`，或从源码构建并启用 `--enable-libvmaf`）
+- libvmaf 2.x 或 3.x
+- 来自 `requirements.txt` 的 Python 包：`numpy`、`matplotlib`、`scenedetect` + `opencv-python`
+  （PySceneDetect 和 OpenCV 在运行时是可选的 —— 如果缺失，流水线会回退到 FFmpeg
+  镜头检测，并跳过 RD 图表）
 
-**Optional:**
-- `torch` / HuggingFace `transformers` — for future CNN/transformer feature extraction
+**可选：**
+- `torch` / HuggingFace `transformers` —— 用于未来的 CNN/Transformer 特征提取
 
-Verify your FFmpeg has libvmaf:
+验证你的 FFmpeg 是否包含 libvmaf：
 
 ```bash
 ffmpeg -filters | grep vmaf
@@ -210,30 +210,30 @@ ffmpeg -filters | grep vmaf
 
 ---
 
-## Usage
+## 使用
 
-### Standard Pipeline — bitrate or CRF sweep
+### 标准流水线 — 码率或 CRF 扫描
 
 ```bash
-# Bitrate sweep across full source
+# 对整个源视频进行码率扫描
 python3 video_quality_pipeline.py source.mov --output-dir ./results
 
-# CRF sweep
+# CRF 扫描
 python3 video_quality_pipeline.py source.mov \
   --crfs 18 20 22 24 26 28 \
   --output-dir ./results
 
-# Specific codec
+# 指定编解码器
 python3 video_quality_pipeline.py source.mov \
   --codec libx265 \
   --crfs 18 20 22 24 26 28 \
   --output-dir ./results
 ```
 
-### Dynamic Optimizer — oracle mode, generates training data
+### Dynamic Optimizer — Oracle 模式，生成训练数据
 
 ```bash
-# SDR source
+# SDR 源
 python3 video_quality_pipeline.py source.mov \
   --dynamic-optimizer \
   --detector pyscenedetect \
@@ -244,7 +244,7 @@ python3 video_quality_pipeline.py source.mov \
   --export-training-data records.jsonl \
   --output-dir ./eval_output/$(basename source.mov .mov)
 
-# HDR source (auto-detected, no flag needed)
+# HDR 源（自动检测，无需额外标志）
 python3 video_quality_pipeline.py hdr_source.mp4 \
   --dynamic-optimizer \
   --detector pyscenedetect \
@@ -255,7 +255,7 @@ python3 video_quality_pipeline.py hdr_source.mp4 \
   --output-dir ./eval_output/hdr_clip
 ```
 
-Run across multiple clips — records accumulate in the same JSONL file:
+跨多个片段运行 —— 记录会累积到同一个 JSONL 文件中：
 
 ```bash
 for clip in ./masters/*.mov; do
@@ -270,7 +270,7 @@ for clip in ./masters/*.mov; do
 done
 ```
 
-### Train the RD model
+### 训练 RD 模型
 
 ```bash
 python3 video_quality_pipeline.py placeholder.mov \
@@ -278,7 +278,7 @@ python3 video_quality_pipeline.py placeholder.mov \
   --training-data records.jsonl
 ```
 
-### Learned Controller — fast inference without full sweep
+### 学习控制器 — 无需完整扫描的快速推理
 
 ```bash
 python3 video_quality_pipeline.py source.mov \
@@ -286,29 +286,29 @@ python3 video_quality_pipeline.py source.mov \
   --vmaf-target 93 \
   --output-dir ./results
 
-# With title-level bitrate budget (Lagrange allocation)
+# 使用标题级码率预算（拉格朗日分配）
 python3 video_quality_pipeline.py source.mov \
   --model-path model.json \
   --bit-budget-kbps 3000 \
   --output-dir ./results
 ```
 
-### Ladder Generator — content-adaptive ABR ladder
+### 码率阶梯生成器 — 内容自适应 ABR 阶梯
 
 ```bash
-# Generate ladder from trained model (prediction only, no encoding)
+# 从训练好的模型生成阶梯（仅预测，不编码）
 python3 ladder_generator.py source.mov \
   --model model.json \
   --output-dir ./ladder_output
 
-# Custom resolution set and VMAF targets
+# 自定义分辨率集合和 VMAF 目标
 python3 ladder_generator.py source.mov \
   --model model.json \
   --resolutions 360 540 720 1080 \
   --vmaf-targets 65 75 85 92 95 \
   --output-dir ./ladder_output
 
-# Generate and encode all renditions (multi-lane parallel)
+# 生成并编码所有 rendition（多路并行）
 python3 ladder_generator.py source.mov \
   --model model.json \
   --resolutions 360 540 720 1080 \
@@ -316,21 +316,21 @@ python3 ladder_generator.py source.mov \
   --output-dir ./ladder_output
 ```
 
-Outputs: `ladder.json` (rung definitions with per-chunk CRF assignments), `master.m3u8` (HLS), `manifest.mpd` (DASH), and per-rung stub media playlists.
+输出：`ladder.json`（包含逐分块 CRF 分配的档位定义）、`master.m3u8`（HLS）、`manifest.mpd`（DASH），以及每个档位的占位媒体播放列表。
 
-### Plot RD curves
+### 绘制 RD 曲线
 
 ```bash
-# Single run
+# 单次运行
 python3 plot_rd.py eval_output/results.csv -o graphs/
 
-# Codec comparison overlay
+# 编解码器对比叠加
 python3 plot_rd.py h264_results.csv \
   --compare h265_results.csv av1_results.csv \
   --labels "H.264" "H.265" "AV1" \
   -o graphs/
 
-# With BD-rate table
+# 带 BD-rate 表
 python3 plot_rd.py h264_results.csv \
   --compare h265_results.csv \
   --labels "H.264 (baseline)" "H.265" \
@@ -340,72 +340,72 @@ python3 plot_rd.py h264_results.csv \
 
 ---
 
-## Source Material Requirements
+## 源素材要求
 
-The oracle measures quality loss from master to delivery encode. The source must be a high-quality master — not a delivery encode re-encoded.
+Oracle 测量的是从母版到交付编码的质量损失。源文件必须是高质量母版，而不是被二次编码的交付成品。
 
-| Codec | Typical bitrate | Suitability |
+| 编解码器 | 典型码率 | 适用性 |
 |---|---|---|
-| ProRes 422 / 4444 | 80–220 Mbps | Excellent |
-| DNxHD / DNxHR | 60–175 Mbps | Excellent |
-| Uncompressed / FFV1 | varies | Excellent |
-| H.264 at 50+ Mbps | high | Acceptable |
-| H.264 at < 20 Mbps | low | Poor — delivery encode |
+| ProRes 422 / 4444 | 80–220 Mbps | 极佳 |
+| DNxHD / DNxHR | 60–175 Mbps | 极佳 |
+| 未压缩 / FFV1 | 不定 | 极佳 |
+| H.264，50+ Mbps | 高 | 可接受 |
+| H.264，< 20 Mbps | 低 | 较差 —— 交付编码 |
 
-The `--validate` flag will warn if source appears to be a delivery encode. A clip like `tears_of_steel.mov` at 6 Mbps H.264 will produce VMAF scores in the 20-40 range — measuring encode-against-encode, not master-against-delivery.
+如果源文件看起来像交付编码，`--validate` 会发出警告。像 `tears_of_steel.mov` 这样 6 Mbps 的 H.264 片段，其 VMAF 分数会在 20-40 之间 —— 这测量的是“编码对编码”，而不是“母版对交付”。
 
 ---
 
-## Output Files
+## 输出文件
 
-Each pipeline run produces in `--output-dir`:
+每次流水线运行会在 `--output-dir` 中生成：
 
-| File | Description |
+| 文件 | 描述 |
 |---|---|
-| `results.csv` | Aggregate quality results |
-| `chunks_results.csv` | Per-chunk metrics (dynamic optimizer) |
-| `run_manifest.json` | Full provenance record |
-| `records.jsonl` | Training records for RDCurveModel (with `--export-training-data`) |
-| `rd_curves.png` | Rate-distortion curve plots |
-| `*_dynamic_optimized.mp4` | Final assembled output (dynamic optimizer) |
+| `results.csv` | 汇总质量结果 |
+| `chunks_results.csv` | 逐分块指标（Dynamic Optimizer） |
+| `run_manifest.json` | 完整来源追溯记录 |
+| `records.jsonl` | RDCurveModel 的训练记录（使用 `--export-training-data`） |
+| `rd_curves.png` | 率失真曲线图 |
+| `*_dynamic_optimized.mp4` | 最终拼接输出（Dynamic Optimizer） |
 
-Ladder generator produces in `--output-dir`:
+阶梯生成器会在 `--output-dir` 中生成：
 
-| File | Description |
+| 文件 | 描述 |
 |---|---|
-| `ladder.json` | Rung definitions with per-chunk CRF assignments |
-| `master.m3u8` | HLS master playlist |
+| `ladder.json` | 包含逐分块 CRF 分配的档位定义 |
+| `master.m3u8` | HLS 主播放列表 |
 | `manifest.mpd` | DASH MPD |
-| `{rung_label}/media.m3u8` | Per-rung HLS media playlist (stub) |
-| `{rung_label}/chunk_NNNN.mp4` | Frame-exact encoded chunks per rung (with `--encode`) |
-| `{rung_label}/vmaf_NNNN.json` | Per-chunk VMAF logs per rung (with `--encode`) |
+| `{rung_label}/media.m3u8` | 每个档位的 HLS 媒体播放列表（占位） |
+| `{rung_label}/chunk_NNNN.mp4` | 每个档位帧精确的编码分块（使用 `--encode`） |
+| `{rung_label}/vmaf_NNNN.json` | 每个档位的逐分块 VMAF 日志（使用 `--encode`） |
 
 ---
 
-## Configuration Reference
+## 配置参考
 
-| Flag | Default | Description |
+| 参数 | 默认值 | 描述 |
 |---|---|---|
-| `--codec` | `libx264` | Encoding codec |
-| `--preset` | `medium` | Encoder preset |
-| `--crfs` | — | CRF sweep values (overrides `--bitrates`) |
-| `--bitrates` | 200–8000 kbps | Bitrate sweep values |
-| `--jobs` | 1 | Parallel chunk sweeps |
-| `--vmaf-target` | 93.0 | VMAF floor for optimal selection |
-| `--detector` | `ffmpeg` | Scene detector: `ffmpeg` or `pyscenedetect` |
-| `--scene-threshold` | 27.0 | Detection sensitivity |
-| `--min-chunk-duration` | 2.0s | Minimum chunk length |
-| `--encoder-context` | 2.0s | Pre-roll context for encoder warm-up |
-| `--hdr-vmaf-normalise` | auto | Force HDR VMAF normalisation |
-| `--validate` | — | Validate source and exit |
-| `--export-training-data` | — | Path to accumulate oracle training records |
+| `--codec` | `libx264` | 编码编解码器 |
+| `--preset` | `medium` | 编码器预设 |
+| `--crfs` | — | CRF 扫描值（覆盖 `--bitrates`） |
+| `--bitrates` | 200–8000 kbps | 码率扫描值 |
+| `--jobs` | 1 | 并行分块扫描数 |
+| `--vmaf-target` | 93.0 | 最优选择所需的 VMAF 下限 |
+| `--detector` | `ffmpeg` | 场景检测器：`ffmpeg` 或 `pyscenedetect` |
+| `--scene-threshold` | 27.0 | 检测灵敏度 |
+| `--min-chunk-duration` | 2.0s | 最小分块长度 |
+| `--encoder-context` | 2.0s | 编码器预热用的预卷上下文 |
+| `--hdr-vmaf-normalise` | auto | 强制启用 HDR VMAF 归一化 |
+| `--validate` | — | 校验源文件后退出 |
+| `--export-training-data` | — | 累积 Oracle 训练记录的路径 |
 
 ---
 
-## Hardware Acceleration
+## 硬件加速
 
 ```bash
-# Apple VideoToolbox (macOS)
+# Apple VideoToolbox（macOS）
 python3 video_quality_pipeline.py source.mov --hw-accel videotoolbox
 
 # NVIDIA NVENC
@@ -415,28 +415,28 @@ python3 video_quality_pipeline.py source.mov --hw-accel nvenc
 python3 video_quality_pipeline.py source.mov --hw-accel qsv
 ```
 
-Note: hardware encoders produce different RD characteristics than software encoders. Don't mix hardware and software oracle runs in the same training dataset.
+注意：硬件编码器产生的 RD 特性与软件编码器不同。不要在同一个训练数据集中混用硬件和软件 Oracle 运行。
 
 ---
 
-## Relationship to Industry Approaches
+## 与业界方法的关系
 
-Netflix's per-title encoding (2015) and per-shot encoding (2018) established that per-content encoding optimization significantly reduces bitrate at equivalent quality — 20-50% in published results. The oracle mode in this pipeline implements the same core concept: find the optimal encoding parameters for each shot by measuring, then apply them.
+Netflix 的逐标题编码（2015）和逐镜头编码（2018）确立了按内容优化编码参数可以显著降低同等质量下的码率 —— 公开结果中为 20-50%。本流水线的 Oracle 模式实现了相同的核心理念：通过测量找到每个镜头的最优编码参数，然后应用它们。
 
-The learned controller extends this by replacing the expensive per-shot sweep with a fast content analysis pass — the approach needed to make per-shot optimization practical at scale where running a full CRF sweep on every chunk of every title isn't economically feasible.
+学习控制器通过用快速内容分析过程替代昂贵的逐镜头扫描来扩展这一思路 —— 这是在规模化场景中让逐镜头优化切实可行的方式，因为对每个标题的每个分块执行完整 CRF 扫描在经济上不可行。
 
-Meta's March 2026 engineering post on FFmpeg describes two features their team helped upstream into FFmpeg 7.0/8.0: threaded multi-lane encoding and in-loop real-time quality metrics. Both are implemented here. The multi-lane encoder shares a single decode pass across all CRF variants; the in-loop VMAF inserts a decoder after each encoder to measure quality without a separate pass. Together they implement the same efficiency architecture Meta uses to process over one billion video uploads per day.
+Meta 在 2026 年 3 月关于 FFmpeg 的工程博客中描述了他们团队帮助合入 FFmpeg 7.0/8.0 的两个特性：多线程多路编码和环内实时质量指标。本项目的这两个特性均已实现。多路编码器在所有 CRF 变体之间共享一次解码；环内 VMAF 在每个编码器之后插入解码器以在不单独测量的情况下衡量质量。它们共同实现了与 Meta 每天处理十亿以上视频上传所用的相同效率架构。
 
-The content feature extraction (SI, TI, luma, luma range) provides the basis for the current model. The natural extension is richer feature representations — CNN embeddings from pretrained visual models, video transformer features — that capture content complexity properties SI and TI cannot distinguish, particularly film grain vs. structured texture, and predictable vs. chaotic motion. CLIP embeddings are a tractable near-term upgrade that would improve prediction accuracy on the edge cases where the current linear model fails.
-
----
-
-## Background
-
-This project grew out of work managing video ingest pipelines for broadcast media archives, where the challenge of encoding heterogeneous archival content — everything from pristine studio footage to degraded field recordings — made the limitations of uniform encoding parameters concrete. Per-shot quality measurement and adaptive encoding are as relevant to a 50,000-hour archival digitization queue as they are to a streaming platform's title catalog.
+内容特征提取（SI、TI、亮度、亮度范围）构成了当前模型的基础。自然的扩展方向是更丰富的特征表示 —— 来自预训练视觉模型的 CNN 嵌入、视频 Transformer 特征 —— 用以捕捉 SI 和 TI 无法区分的复杂度属性，尤其是胶片颗粒与结构化纹理、可预测运动与混乱运动之间的区别。CLIP 嵌入是一个近期可实施的升级，可提高当前线性模型失效的边界情况下的预测精度。
 
 ---
 
-## License
+## 背景
+
+本项目源于管理广播媒体档案的视频入库流水线的工作。在编码异构档案内容时 —— 从原始演播室素材到退化的现场录制 —— 统一编码参数的局限性变得非常具体。逐镜头质量测量和自适应编码对于 50,000 小时的档案数字化任务，与对于流媒体平台的标题目录同样重要。
+
+---
+
+## 许可证
 
 MIT
