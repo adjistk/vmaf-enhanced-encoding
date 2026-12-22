@@ -51,6 +51,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -86,6 +87,7 @@ try:
         detect_boundaries_pyscenedetect,
         get_keyframe_frames,
         _auto_configure_metrics,
+        _validate_hw_accel_support,
         resolve_ffmpeg_path,
         resolve_ffprobe_path,
     )
@@ -513,6 +515,7 @@ class LadderGenerator:
         detector:      str   = "pyscenedetect",
         min_chunk_s:   float = 2.0,
         vmaf_accel:    str   = "auto",
+        parallel_jobs: int   = 1,
     ) -> LadderResult:
         """
         Generate a content-adaptive ladder for source_path.
@@ -559,6 +562,7 @@ class LadderGenerator:
         cfg.preset       = preset
         cfg.output_dir   = output_dir
         cfg.vmaf_accel   = vmaf_accel
+        cfg.parallel_jobs = max(1, int(parallel_jobs or 1))
 
         cfg.color_meta = probe_color_metadata(cfg)
         _auto_configure_metrics(cfg)
@@ -593,13 +597,35 @@ class LadderGenerator:
         log.info("  %d chunks detected", len(chunks))
 
         # ── 4. Per-chunk feature extraction ───────────────────────────────────
-        log.info("=== Feature Extraction (%d chunks) ===", len(chunks))
-        chunk_features = []
-        for i, chunk in enumerate(chunks):
-            feats = extract_shot_features(chunk, cfg)
-            chunk_features.append(feats)
-            if (i + 1) % 10 == 0:
-                log.info("  Extracted features for %d / %d chunks", i + 1, len(chunks))
+        log.info("=== Feature Extraction (%d chunks, jobs=%d) ===",
+                 len(chunks), cfg.parallel_jobs)
+        feats_by_index = {}
+        with ThreadPoolExecutor(max_workers=cfg.parallel_jobs) as executor:
+            futures = {
+                executor.submit(extract_shot_features, chunk, cfg): chunk
+                for chunk in chunks
+            }
+            done = 0
+            for future in as_completed(futures):
+                chunk = futures[future]
+                try:
+                    feats_by_index[chunk.index] = future.result()
+                except Exception as exc:
+                    log.exception(
+                        "[Chunk %04d] Feature extraction failed: %s", chunk.index, exc,
+                    )
+                    feats_by_index[chunk.index] = {
+                        "chunk_index": chunk.index,
+                        "start_time":  round(chunk.start_time, 4),
+                        "end_time":    round(chunk.end_time, 4),
+                        "duration":    round(chunk.duration, 4),
+                        "frame_count": chunk.frame_count,
+                        "si": None, "ti": None, "mean_luma": None, "luma_range": None,
+                    }
+                done += 1
+                if done % 10 == 0:
+                    log.info("  Extracted features for %d / %d chunks", done, len(chunks))
+        chunk_features = [feats_by_index[c.index] for c in chunks]
 
         log.info("  Feature extraction complete")
 
@@ -905,6 +931,11 @@ def _encode_ladder_renditions(
     cfg.codec        = args.codec
     cfg.preset       = args.preset
     cfg.vmaf_accel   = getattr(args, "vmaf_accel", "auto")
+    cfg.hw_accel     = getattr(args, "hw_accel", "none") or "none"
+    cfg.hw_encoder_jobs = max(1, int(getattr(args, "hw_encoder_jobs", 1) or 1))
+    cfg.vmaf_cuda_jobs  = max(1, int(getattr(args, "vmaf_cuda_jobs", 1) or 1))
+    cfg.parallel_jobs = max(1, int(getattr(args, "jobs", 1) or 1))
+    _validate_hw_accel_support(cfg.codec, cfg.hw_accel)
     cfg.color_meta   = probe_color_metadata(cfg)
     _auto_configure_metrics(cfg)
 
@@ -918,25 +949,25 @@ def _encode_ladder_renditions(
     chunks = _prepare_chunks(cfg, do_cfg)
 
     log.info(
-        "Encoding %d rungs × %d chunks = %d total encodes (multi-lane per chunk)",
+        "Encoding %d rungs × %d chunks = %d total encodes "
+        "(multi-lane per chunk, jobs=%d, hw_accel=%s)",
         len(result.rungs), len(chunks), len(result.rungs) * len(chunks),
+        cfg.parallel_jobs, cfg.hw_accel,
     )
 
-    for chunk_idx, chunk in enumerate(chunks):
+    def _encode_one_chunk(chunk_idx: int, chunk) -> tuple:
         log.info(
             "[Chunk %04d/%04d]  %.2fs–%.2fs  (%d frames)",
             chunk_idx, len(chunks) - 1,
             chunk.start_time, chunk.end_time, chunk.frame_count,
         )
 
-        # Build one LaneSpec per rung for this chunk
         lanes = []
         for rung in result.rungs:
             rung_dir = os.path.join(output_dir, rung.label)
             os.makedirs(rung_dir, exist_ok=True)
 
             chunk_crf = rung.per_chunk_crfs.get(chunk.index, 23)
-
             lane = LaneSpec(
                 crf           = chunk_crf,
                 output_path   = os.path.join(
@@ -954,10 +985,9 @@ def _encode_ladder_renditions(
         # scoped to the chunk rather than the full title.
         chunk_ref = os.path.join(do_cfg.chunk_dir, f"chunk_{chunk.index:04d}_ref.mkv")
         if not _extract_chunk_reference(cfg, chunk, chunk_ref):
-            continue
+            return chunk_idx, lanes, {}
 
         try:
-            # Encode all rungs for this chunk in one multi-lane pass with VMAF
             outcomes = encode_multilane_with_vmaf(
                 cfg             = cfg,
                 lanes           = lanes,
@@ -968,15 +998,33 @@ def _encode_ladder_renditions(
                 os.remove(chunk_ref)
             except OSError:
                 pass
+        return chunk_idx, lanes, outcomes
 
-        # Log per-rung results
+    results_by_chunk: dict = {}
+    with ThreadPoolExecutor(max_workers=cfg.parallel_jobs) as executor:
+        futures = {
+            executor.submit(_encode_one_chunk, idx, chunk): chunk
+            for idx, chunk in enumerate(chunks)
+        }
+        for future in as_completed(futures):
+            chunk = futures[future]
+            try:
+                chunk_idx, lanes, outcomes = future.result()
+                results_by_chunk[chunk_idx] = (lanes, outcomes)
+            except Exception as exc:
+                log.exception(
+                    "[Chunk %04d] Ladder encode failed: %s", chunk.index, exc,
+                )
+
+    for chunk_idx in sorted(results_by_chunk):
+        lanes, outcomes = results_by_chunk[chunk_idx]
         for lane, rung in zip(lanes, result.rungs):
-            outcome = outcomes.get(lane.label, {})
+            outcome = outcomes.get(lane.output_path, {})
             vmaf    = outcome.get("vmaf")
             br      = outcome.get("bitrate_kbps", 0)
             log.info(
-                "  %-20s  CRF=%-3d  VMAF=%-6s  %.0f kbps",
-                rung.label, lane.crf,
+                "  [Chunk %04d] %-20s  CRF=%-3d  VMAF=%-6s  %.0f kbps",
+                chunk_idx, rung.label, lane.crf,
                 f"{vmaf:.2f}" if vmaf is not None else "—",
                 br,
             )
@@ -1021,7 +1069,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ffprobe", default="", dest="ffprobe_path",
                    help="Path to ffprobe binary (default: AVENC_FFPROBE env var, else sibling of ffmpeg)")
     p.add_argument("--vmaf-accel", default="auto", choices=["auto", "cuda", "cpu"],
-                   help="VMAF feature extraction backend: auto (CUDA if FFmpeg has libvmaf_cuda), cuda, or cpu")
+                   help="VMAF feature extraction backend: auto (CUDA if FFmpeg has libvmaf_cuda), cuda, or cpu "
+                        "(HDR normalisation uses CPU-only zscale and forces CPU)")
+    p.add_argument("--jobs", type=int, default=1, metavar="N",
+                   help="Parallel chunk workers for feature extraction and --encode (default 1)")
+    p.add_argument("--hw-accel", default="none",
+                   choices=["none", "videotoolbox", "nvenc", "qsv", "amf"],
+                   help="Hardware encoder backend for --encode (default none)")
+    p.add_argument("--hw-encoder-jobs", type=int, default=1, metavar="N",
+                   help="Max concurrent hardware-encoder FFmpeg processes for --encode (default 1)")
+    p.add_argument("--vmaf-cuda-jobs", type=int, default=1, metavar="N",
+                   help="Max concurrent libvmaf_cuda measurement processes (default 1)")
 
     return p
 
@@ -1049,6 +1107,12 @@ def main():
                   "--train-model first.")
         sys.exit(1)
 
+    try:
+        _validate_hw_accel_support(args.codec, args.hw_accel)
+    except ValueError as exc:
+        log.error("%s", exc)
+        sys.exit(2)
+
     # Generate ladder
     generator = LadderGenerator(model=model)
     result = generator.generate(
@@ -1064,6 +1128,7 @@ def main():
         detector         = args.detector,
         min_chunk_s      = args.min_chunk_duration,
         vmaf_accel       = args.vmaf_accel,
+        parallel_jobs    = args.jobs,
     )
 
     print_ladder_report(result)

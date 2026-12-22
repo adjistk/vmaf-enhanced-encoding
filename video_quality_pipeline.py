@@ -8,6 +8,7 @@ Generates: Bit-Distortion (Rate-Distortion) curve graphs
 import subprocess
 import json
 import csv
+import math
 import os
 import re
 import argparse
@@ -17,6 +18,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 import shutil
 import copy
+import contextlib
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # --- Optional dependencies (graceful fallback messages) ---
@@ -110,10 +113,13 @@ class EvalConfig:
     ffprobe_path: str = "ffprobe"
     vmaf_model: str = ""           # "" = default model; or full path to .json model
     vmaf_accel: str = "auto"       # "auto", "cuda", "cpu" — VMAF feature extraction backend
-    threads: int = 0               # 0 = auto
+    vmaf_cuda_jobs: int = 1        # max concurrent libvmaf_cuda processes (--jobs gate)
+    hw_encoder_jobs: int = 1       # max concurrent hardware-encoder FFmpeg processes
+    threads: int = 0               # 0 = auto (per-worker / per-lane budget)
     keep_encoded: bool = False     # keep encoded files after eval
     hw_accel: str = "none"         # "none", "videotoolbox", "nvenc", "qsv", "amf"
     parallel_jobs: int = 1         # parallel encode+evaluate workers
+    vmaf_model_auto_done: bool = False  # internal: auto VMAF model probe already attempted
     keyframe_interval: int = 0     # 0 = encoder default; >0 forces -g N (e.g. 48 for 2s@24fps)
     force_pix_fmt: str = ""        # "" = auto (match source bit depth); or e.g. "yuv420p" / "yuv420p10le"
     preserve_hdr: bool = True      # carry through color primaries, transfer, mastering display, MaxCLL/MaxFALL
@@ -234,9 +240,14 @@ def encode_video(
     """Encode reference video at a given bitrate or CRF, with optional GPU acceleration."""
     hw = cfg.hw_accel
     encoder = _resolve_encoder(cfg.codec, hw)
+    dec_threads, filt_threads, lane_threads = _thread_plan(cfg, 1)
 
     cmd = [cfg.ffmpeg_path, "-y"]
+    if filt_threads:
+        cmd += ["-filter_threads", str(filt_threads)]
     cmd += _hwaccel_flags(hw)
+    if dec_threads and hw == "none":
+        cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", cfg.reference, "-c:v", encoder, "-an"]
     cmd += _container_tag_flags(cfg.codec, encoder)
     cmd += _quality_flags(cfg.codec, hw, crf, bitrate_kbps)
@@ -253,6 +264,8 @@ def encode_video(
 
     if cfg.threads > 0:
         cmd += ["-threads", str(cfg.threads)]
+    elif lane_threads and not _is_hw_encoder(encoder):
+        cmd += ["-threads", str(lane_threads)]
 
     # Exact PTS timing: use fps_num as the MP4 timescale so each frame
     # occupies exactly fps_den ticks with no rounding.  For 59.94 fps
@@ -265,7 +278,7 @@ def encode_video(
     cmd.append(output_path)
 
     log.info("Encoding [%s] → %s", encoder, output_path)
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True)
     if result.returncode != 0:
         log.error("FFmpeg encode failed:\n%s", result.stderr[-2000:])
         return False
@@ -384,6 +397,107 @@ def _filter_path(path: str) -> str:
     return f"'{escaped}'"
 
 
+def _build_cpu_metric_filter_parts(
+    dist_label: str,
+    ref_label: str,
+    need_psnr: bool,
+    need_ssim: bool,
+    psnr_stats: str = "",
+    ssim_stats: str = "",
+    suffix: str = "",
+) -> tuple:
+    """Build CPU psnr/ssim filter branches from CPU frame labels.
+
+    Used when VMAF runs on CUDA: libvmaf_cuda does not reliably support the
+    psnr / float_ssim feature extractors, so VMAF stays on the GPU while
+    PSNR/SSIM are computed by FFmpeg's standalone filters on CPU copies of
+    the same frames.  Returns (filter_parts, output_maps).
+    """
+    parts = []
+    maps = []
+    if not (need_psnr or need_ssim):
+        return parts, maps
+
+    if need_psnr and need_ssim:
+        parts.append(f"{dist_label}split=2[dist_p{suffix}][dist_s{suffix}]")
+        parts.append(f"{ref_label}split=2[ref_p{suffix}][ref_s{suffix}]")
+        d_p, r_p = f"[dist_p{suffix}]", f"[ref_p{suffix}]"
+        d_s, r_s = f"[dist_s{suffix}]", f"[ref_s{suffix}]"
+    elif need_psnr:
+        d_p, r_p = dist_label, ref_label
+        d_s = r_s = ""
+    else:
+        d_s, r_s = dist_label, ref_label
+        d_p = r_p = ""
+
+    if need_psnr:
+        parts.append(
+            f"{d_p}{r_p}psnr=stats_file={_filter_path(psnr_stats)}[psnr_out{suffix}]"
+        )
+        maps.append(f"[psnr_out{suffix}]")
+    if need_ssim:
+        parts.append(
+            f"{d_s}{r_s}ssim=stats_file={_filter_path(ssim_stats)}[ssim_out{suffix}]"
+        )
+        maps.append(f"[ssim_out{suffix}]")
+    return parts, maps
+
+
+def _parse_psnr_stats(path: str) -> list:
+    """Parse FFmpeg psnr filter stats_file → per-frame psnr_y list."""
+    frames = []
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.search(r"\bpsnr_y:([^\s]+)", line)
+                if not m:
+                    continue
+                try:
+                    val = float(m.group(1))
+                except ValueError:
+                    continue
+                if not math.isfinite(val):
+                    val = 60.0  # match libvmaf's psnr_y ceiling
+                frames.append(val)
+    except OSError:
+        pass
+    return frames
+
+
+def _parse_ssim_stats(path: str) -> list:
+    """Parse FFmpeg ssim filter stats_file → per-frame luma SSIM list."""
+    frames = []
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.search(r"\bY:([0-9eE+\-.]+)", line)
+                if not m:
+                    m = re.search(r"\bAll:([0-9eE+\-.]+)", line)
+                if m:
+                    try:
+                        frames.append(float(m.group(1)))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return frames
+
+
+def _merge_stats_metrics(out: dict, psnr_stats: str, ssim_stats: str) -> dict:
+    """Merge separate CPU PSNR/SSIM stats into a parse_vmaf_log() result dict."""
+    if psnr_stats:
+        frames = _parse_psnr_stats(psnr_stats)
+        if frames:
+            out["psnr_frames"] = frames
+            out["psnr"] = sum(frames) / len(frames)
+    if ssim_stats:
+        frames = _parse_ssim_stats(ssim_stats)
+        if frames:
+            out["ssim_frames"] = frames
+            out["ssim"] = sum(frames) / len(frames)
+    return out
+
+
 def resolve_ffmpeg_path(cli_ffmpeg: str = "") -> str:
     """Resolve FFmpeg binary: explicit CLI value → AVENC_FFMPEG env → 'ffmpeg'."""
     if cli_ffmpeg:
@@ -410,26 +524,102 @@ def resolve_ffprobe_path(cli_ffprobe: str = "", ffmpeg_path: str = "") -> str:
 
 _VMAF_CUDA_FILTER_CACHE: dict = {}
 _VMAF_ACCEL_LOGGED: set = set()
+_CUDA_VMAF_RUNTIME_FAILED: set = set()
+_VMAF_CACHE_LOCK = threading.Lock()
+_CONCURRENCY_GATES: dict = {}
+_CONCURRENCY_GATES_LOCK = threading.Lock()
+
+
+def _log_vmaf_once(key) -> bool:
+    """Return True the first time *key* is seen (thread-safe)."""
+    with _VMAF_CACHE_LOCK:
+        if key in _VMAF_ACCEL_LOGGED:
+            return False
+        _VMAF_ACCEL_LOGGED.add(key)
+        return True
+
+
+def _cuda_vmaf_gate(limit: int):
+    """Return a process-wide semaphore capping concurrent CUDA VMAF runs."""
+    key = ("cuda_vmaf", max(1, int(limit or 1)))
+    with _CONCURRENCY_GATES_LOCK:
+        gate = _CONCURRENCY_GATES.get(key)
+        if gate is None:
+            gate = threading.BoundedSemaphore(key[1])
+            _CONCURRENCY_GATES[key] = gate
+        return gate
+
+
+def _hw_encoder_gate(hw: str, limit: int):
+    """Return a process-wide semaphore capping concurrent hardware-encode processes."""
+    key = ("hw_encoder", hw, max(1, int(limit or 1)))
+    with _CONCURRENCY_GATES_LOCK:
+        gate = _CONCURRENCY_GATES.get(key)
+        if gate is None:
+            gate = threading.BoundedSemaphore(key[2])
+            _CONCURRENCY_GATES[key] = gate
+        return gate
+
+
+@contextlib.contextmanager
+def _hw_encoder_guard(cfg: "EvalConfig"):
+    hw = getattr(cfg, "hw_accel", "none") or "none"
+    if hw == "none":
+        yield
+        return
+    limit = max(1, int(getattr(cfg, "hw_encoder_jobs", 1) or 1))
+    with _hw_encoder_gate(hw, limit):
+        yield
+
+
+def _run_ffmpeg_guarded(
+    cmd: list,
+    cfg: "EvalConfig",
+    *,
+    hw_gate: bool = True,
+    cuda_gate: bool = False,
+) -> subprocess.CompletedProcess:
+    """Run an FFmpeg command while honoring hardware-encoder / CUDA gates."""
+    with contextlib.ExitStack() as stack:
+        if hw_gate:
+            stack.enter_context(_hw_encoder_guard(cfg))
+        if cuda_gate:
+            limit = max(1, int(getattr(cfg, "vmaf_cuda_jobs", 1) or 1))
+            stack.enter_context(_cuda_vmaf_gate(limit))
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def _mark_vmaf_cuda_failed(ffmpeg_path: str, reason: str = "") -> None:
+    """Disable libvmaf_cuda for the rest of this process after a runtime failure."""
+    with _VMAF_CACHE_LOCK:
+        if ffmpeg_path in _CUDA_VMAF_RUNTIME_FAILED:
+            return
+        _CUDA_VMAF_RUNTIME_FAILED.add(ffmpeg_path)
+    log.warning(
+        "libvmaf_cuda runtime failure%s; disabling CUDA VMAF for the rest of this run.",
+        f" ({reason})" if reason else "",
+    )
 
 
 def _ffmpeg_has_libvmaf_cuda(ffmpeg_path: str) -> bool:
     """Return True if the FFmpeg binary exposes the libvmaf_cuda filter."""
-    if ffmpeg_path in _VMAF_CUDA_FILTER_CACHE:
-        return _VMAF_CUDA_FILTER_CACHE[ffmpeg_path]
-    has = False
-    try:
-        r = subprocess.run(
-            [ffmpeg_path, "-hide_banner", "-filters"],
-            capture_output=True, text=True, timeout=15,
-        )
-        for line in r.stdout.splitlines():
-            if re.search(r"\blibvmaf_cuda\b", line):
-                has = True
-                break
-    except Exception:
+    with _VMAF_CACHE_LOCK:
+        if ffmpeg_path in _VMAF_CUDA_FILTER_CACHE:
+            return _VMAF_CUDA_FILTER_CACHE[ffmpeg_path]
         has = False
-    _VMAF_CUDA_FILTER_CACHE[ffmpeg_path] = has
-    return has
+        try:
+            r = subprocess.run(
+                [ffmpeg_path, "-hide_banner", "-filters"],
+                capture_output=True, text=True, timeout=15,
+            )
+            for line in r.stdout.splitlines():
+                if re.search(r"\blibvmaf_cuda\b", line):
+                    has = True
+                    break
+        except Exception:
+            has = False
+        _VMAF_CUDA_FILTER_CACHE[ffmpeg_path] = has
+        return has
 
 
 def _use_vmaf_cuda(cfg: "EvalConfig") -> bool:
@@ -437,21 +627,90 @@ def _use_vmaf_cuda(cfg: "EvalConfig") -> bool:
     accel = (getattr(cfg, "vmaf_accel", "auto") or "auto").lower()
     if accel == "cpu":
         return False
+    # HDR PQ→BT.709 normalisation relies on zscale (CPU-only) and cannot run
+    # on CUDA frames.  Force the whole metric stage onto CPU libvmaf so we do
+    # not pay for CPU normalisation + hwupload while still being CPU-bound.
+    if getattr(cfg, "hdr_vmaf_normalise", False):
+        if _log_vmaf_once(("hdr_cpu", cfg.ffmpeg_path, accel)):
+            log.info(
+                "VMAF accel: CPU (HDR normalisation uses CPU-only zscale; "
+                "libvmaf_cuda disabled%s).",
+                " despite --vmaf-accel cuda" if accel == "cuda" else "",
+            )
+        return False
+    # Auto mode only enables CUDA on HD-and-above sources: at lower
+    # resolutions CPU threads/processes already saturate quickly and the GPU
+    # gain is small.  Explicit --vmaf-accel cuda bypasses this threshold.
+    if accel == "auto":
+        height = int((getattr(cfg, "color_meta", None) or {}).get("height") or 0)
+        if 0 < height < 1080:
+            if _log_vmaf_once(("auto_below_1080p", cfg.ffmpeg_path, height)):
+                log.info(
+                    "VMAF accel: CPU (auto: %dp source is below the 1080p CUDA "
+                    "threshold; use --vmaf-accel cuda to force).", height,
+                )
+            return False
+    with _VMAF_CACHE_LOCK:
+        runtime_failed = cfg.ffmpeg_path in _CUDA_VMAF_RUNTIME_FAILED
+    if runtime_failed:
+        if _log_vmaf_once(("runtime_failed", cfg.ffmpeg_path)):
+            log.info("VMAF accel: CPU (libvmaf_cuda disabled after runtime failure).")
+        return False
     if not _ffmpeg_has_libvmaf_cuda(cfg.ffmpeg_path):
-        key = ("unavailable", cfg.ffmpeg_path, accel)
-        if key not in _VMAF_ACCEL_LOGGED:
-            _VMAF_ACCEL_LOGGED.add(key)
+        if _log_vmaf_once(("unavailable", cfg.ffmpeg_path, accel)):
             if accel == "cuda":
                 log.warning(
                     "--vmaf-accel cuda requested but '%s' has no libvmaf_cuda "
                     "filter; falling back to CPU libvmaf.", cfg.ffmpeg_path,
                 )
         return False
-    key = ("cuda", cfg.ffmpeg_path)
-    if key not in _VMAF_ACCEL_LOGGED:
-        _VMAF_ACCEL_LOGGED.add(key)
+    if _log_vmaf_once(("cuda", cfg.ffmpeg_path)):
         log.info("VMAF accel: CUDA (libvmaf_cuda) via %s", cfg.ffmpeg_path)
     return True
+
+
+def _is_hw_encoder(encoder: str) -> bool:
+    """Return True if the resolved FFmpeg encoder name is a hardware encoder."""
+    return (encoder or "").endswith(("_nvenc", "_qsv", "_amf", "_videotoolbox"))
+
+
+def _thread_total(cfg: "EvalConfig") -> Optional[int]:
+    """Total per-process CPU thread budget when cfg.threads is not explicit."""
+    if int(getattr(cfg, "threads", 0) or 0) > 0:
+        return None
+    cpus = os.cpu_count() or 1
+    workers = max(1, int(getattr(cfg, "parallel_jobs", 1) or 1))
+    return max(1, cpus // workers)
+
+
+def _thread_plan(cfg: "EvalConfig", lanes: int = 1) -> tuple:
+    """Split one process's thread budget across decode, filters and encoder lanes.
+
+    Returns (decoder_threads, filter_threads, lane_threads).  When cfg.threads
+    is explicit, decoder/filter auto-budget is disabled (None, None, threads)
+    to preserve the previous user-controlled behaviour.
+    """
+    total = _thread_total(cfg)
+    if total is None:
+        return None, None, int(cfg.threads)
+    decode = max(1, total // 4)
+    filt = max(1, total // 4)
+    enc_pool = max(1, total - decode - filt)
+    lane = max(1, enc_pool // max(1, int(lanes or 1)))
+    return decode, filt, lane
+
+
+def _with_input_threads(args: list, threads: Optional[int]) -> list:
+    """Insert decoder -threads before the first -i in an input argument list."""
+    if not threads:
+        return list(args)
+    out = list(args)
+    try:
+        idx = out.index("-i")
+    except ValueError:
+        return out
+    out[idx:idx] = ["-threads", str(threads)]
+    return out
 
 
 def encode_multilane(
@@ -475,7 +734,7 @@ def encode_multilane(
 
     Returns
     -------
-    dict mapping lane label → True/False (success/failure per lane).
+    dict mapping lane output_path → True/False (success/failure per lane).
     """
     if not lanes:
         return {}
@@ -484,6 +743,7 @@ def encode_multilane(
     hw     = cfg.hw_accel
     encoder = _resolve_encoder(cfg.codec, hw)
     n = len(lanes)
+    dec_threads, filt_threads, lane_threads = _thread_plan(cfg, n)
 
     # ── Build filter_complex ─────────────────────────────────────────────────
     # [0:v] → split=N → [v0][v1]...[vN-1]
@@ -506,7 +766,11 @@ def encode_multilane(
 
     # ── Assemble FFmpeg command ───────────────────────────────────────────────
     cmd = [cfg.ffmpeg_path, "-y"]
+    if filt_threads:
+        cmd += ["-filter_complex_threads", str(filt_threads)]
     cmd += _hwaccel_flags(hw)
+    if dec_threads and hw == "none":
+        cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", source]
     cmd += ["-filter_complex", filter_complex]
 
@@ -534,6 +798,8 @@ def encode_multilane(
 
         if cfg.threads > 0:
             cmd += ["-threads", str(cfg.threads)]
+        elif lane_threads and not _is_hw_encoder(encoder):
+            cmd += ["-threads", str(lane_threads)]
 
         if fps_num > 0 and lane.output_path.lower().endswith(".mp4"):
             cmd += ["-video_track_timescale", str(fps_num)]
@@ -546,19 +812,19 @@ def encode_multilane(
         ", ".join(l.label for l in lanes),
         os.path.dirname(lanes[0].output_path),
     )
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True)
 
     outcomes = {}
     if result.returncode != 0:
         log.error("Multi-lane FFmpeg encode failed:\n%s", result.stderr[-3000:])
         for lane in lanes:
-            outcomes[lane.label] = False
+            outcomes[lane.output_path] = False
         return outcomes
 
     # Verify each output file was created
     for lane in lanes:
         ok = os.path.exists(lane.output_path) and os.path.getsize(lane.output_path) > 0
-        outcomes[lane.label] = ok
+        outcomes[lane.output_path] = ok
         if ok:
             log.info("  %-12s → %s", lane.label, lane.output_path)
         else:
@@ -604,11 +870,12 @@ def encode_multilane_with_vmaf(
 
     Returns
     -------
-    dict mapping lane label → dict with keys:
+    dict mapping lane output_path → dict with keys:
         'encode_ok'  : bool
         'vmaf'       : float or None
         'psnr'       : float or None
         'ssim'       : float or None
+        'psnr_frames': list
         'bitrate_kbps': float
     """
     if not lanes:
@@ -636,11 +903,12 @@ def encode_multilane_with_vmaf(
                     ref_scale=(lane.width, lane.height) if lane.width and lane.height else None,
                 )
             br = probe_bitrate(cfg, lane.output_path) if ok else 0.0
-            results[lane.label] = {
+            results[lane.output_path] = {
                 "encode_ok":    ok,
                 "vmaf":         vmaf_data.get("vmaf"),
                 "psnr":         vmaf_data.get("psnr"),
                 "ssim":         vmaf_data.get("ssim"),
+                "psnr_frames":  vmaf_data.get("psnr_frames", []),
                 "bitrate_kbps": br,
             }
         return results
@@ -649,25 +917,30 @@ def encode_multilane_with_vmaf(
     hw      = cfg.hw_accel
     encoder = _resolve_encoder(cfg.codec, hw)
     n       = len(lanes)
+    dec_threads, filt_threads, lane_threads = _thread_plan(cfg, n)
     hdr     = cfg.hdr_vmaf_normalise
     normalise = _build_normalise_chain()
 
     # Use libvmaf_cuda only when input frames are software (default software
-    # decode); nvenc/qsv hwaccel may keep frames on GPU and use different filters.
-    use_cuda = _use_vmaf_cuda(cfg) and hw in ("none", "videotoolbox", "amf")
+    # decode, nvenc/qsv via hwaccel auto-download).
+    use_cuda = _use_vmaf_cuda(cfg) and hw in ("none", "videotoolbox", "nvenc", "qsv", "amf")
     vmaf_name = "libvmaf_cuda" if use_cuda else "libvmaf"
     upload = ",hwupload_cuda" if use_cuda else ""
+    # libvmaf_cuda does not reliably support psnr / float_ssim feature
+    # extractors: keep VMAF on GPU and compute PSNR/SSIM on CPU copies.
+    separate_metrics = use_cuda and (cfg.enable_psnr or cfg.enable_ssim)
 
     # ── Build libvmaf filter string (shared options, lane-specific log path) ──
-    def _vmaf_filter(log_path: str) -> str:
+    def _vmaf_filter(log_path: str, include_features: bool = True) -> str:
         opts = f"log_fmt=json:log_path={_filter_path(log_path)}"
         if cfg.vmaf_model:
             opts += f":model=path={_filter_path(cfg.vmaf_model)}"
         features = []
-        if cfg.enable_psnr:
-            features.append("name=psnr")
-        if cfg.enable_ssim:
-            features.append("name=float_ssim")
+        if include_features:
+            if cfg.enable_psnr:
+                features.append("name=psnr")
+            if cfg.enable_ssim:
+                features.append("name=float_ssim")
         if features:
             opts += ":feature=" + "|".join(features)
         return f"{vmaf_name}={opts}"
@@ -705,25 +978,53 @@ def encode_multilane_with_vmaf(
     # the filtergraph by loopback decoder i (-dec i:0 → [dec:i]).
     #
     vmaf_parts = []
+    metric_maps = []
+    stats_by_path = {}
     for i, lane in enumerate(lanes):
         dec_in  = f"[dec:{i}]"
         ref_in  = ref_inputs[i]
         vmaf_out = f"[vmaf{i}]"
-        vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
+        psnr_stats = f"{lane.vmaf_log_path}.psnr.stats"
+        ssim_stats = f"{lane.vmaf_log_path}.ssim.stats"
+        _safe_remove(psnr_stats)
+        _safe_remove(ssim_stats)
+        stats_by_path[lane.output_path] = (psnr_stats, ssim_stats)
 
         if hdr:
+            vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
             vmaf_parts.append(f"{dec_in}{normalise}{upload}[dist_n{i}]")
             vmaf_parts.append(f"{ref_in}{normalise}{upload}[ref_n{i}]")
             vmaf_parts.append(f"[dist_n{i}][ref_n{i}]{vmaf_opt}{vmaf_out}")
+        elif separate_metrics:
+            prep = "format=yuv420p," if bit_depth > 8 else ""
+            vmaf_parts.append(f"{dec_in}{prep}split=2[dec_v{i}][dist_m{i}]")
+            vmaf_parts.append(f"{ref_in}{prep}split=2[ref_v{i}][ref_m{i}]")
+            vmaf_parts.append(f"[dec_v{i}]hwupload_cuda[dist_c{i}]")
+            vmaf_parts.append(f"[ref_v{i}]hwupload_cuda[ref_c{i}]")
+            vmaf_opt = _vmaf_filter(lane.vmaf_log_path, include_features=False)
+            vmaf_parts.append(f"[dist_c{i}][ref_c{i}]{vmaf_opt}{vmaf_out}")
+            metric_parts, metric_maps_i = _build_cpu_metric_filter_parts(
+                f"[dist_m{i}]", f"[ref_m{i}]",
+                need_psnr=cfg.enable_psnr,
+                need_ssim=cfg.enable_ssim,
+                psnr_stats=psnr_stats,
+                ssim_stats=ssim_stats,
+                suffix=str(i),
+            )
+            vmaf_parts.extend(metric_parts)
+            metric_maps.extend(metric_maps_i)
         elif bit_depth > 8:
+            vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
             vmaf_parts.append(f"{dec_in}format=yuv420p{upload}[dist_8{i}]")
             vmaf_parts.append(f"{ref_in}format=yuv420p{upload}[ref_8{i}]")
             vmaf_parts.append(f"[dist_8{i}][ref_8{i}]{vmaf_opt}{vmaf_out}")
         elif use_cuda:
+            vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
             vmaf_parts.append(f"{dec_in}hwupload_cuda[dist_c{i}]")
             vmaf_parts.append(f"{ref_in}hwupload_cuda[ref_c{i}]")
             vmaf_parts.append(f"[dist_c{i}][ref_c{i}]{vmaf_opt}{vmaf_out}")
         else:
+            vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
             vmaf_parts.append(f"{dec_in}{ref_in}{vmaf_opt}{vmaf_out}")
 
     vmaf_graph = ";".join(vmaf_parts)
@@ -731,7 +1032,14 @@ def encode_multilane_with_vmaf(
     # ── Assemble FFmpeg command ───────────────────────────────────────────────
     fps_num = (cfg.color_meta or {}).get("fps_num", 0)
     cmd = [cfg.ffmpeg_path, "-y"]
+    if use_cuda:
+        # One shared CUDA device context for all lane hwupload_cuda filters.
+        cmd += ["-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu"]
+    if filt_threads:
+        cmd += ["-filter_complex_threads", str(filt_threads)]
     cmd += _hwaccel_flags(hw)
+    if dec_threads and hw == "none":
+        cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", source]
     cmd += ["-filter_complex", encoding_graph]
 
@@ -753,6 +1061,8 @@ def encode_multilane_with_vmaf(
 
         if cfg.threads > 0:
             cmd += ["-threads", str(cfg.threads)]
+        elif lane_threads and not _is_hw_encoder(encoder):
+            cmd += ["-threads", str(lane_threads)]
 
         if fps_num > 0 and lane.output_path.lower().endswith(".mp4"):
             cmd += ["-video_track_timescale", str(fps_num)]
@@ -767,6 +1077,8 @@ def encode_multilane_with_vmaf(
     cmd += ["-filter_complex", vmaf_graph]
     for i in range(n):
         cmd += ["-map", f"[vmaf{i}]"]
+    for m in metric_maps:
+        cmd += ["-map", m]
     cmd += ["-an", "-f", "null", "-"]
 
     log_prefix = "(HDR PQ→linear→BT.709 normalisation) " if hdr else ""
@@ -775,7 +1087,7 @@ def encode_multilane_with_vmaf(
         log_prefix, n, ", ".join(l.label for l in lanes),
     )
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True, cuda_gate=use_cuda)
 
     # ── Parse results ─────────────────────────────────────────────────────────
     outcomes = {}
@@ -787,6 +1099,11 @@ def encode_multilane_with_vmaf(
             result.returncode,
         )
         log.debug("FFmpeg stderr:\n%s", result.stderr[-3000:])
+        if use_cuda:
+            _mark_vmaf_cuda_failed(cfg.ffmpeg_path, f"returncode={result.returncode}")
+        for psnr_stats, ssim_stats in stats_by_path.values():
+            _safe_remove(psnr_stats)
+            _safe_remove(ssim_stats)
         # Graceful fallback to two-pass approach
         encode_multilane(cfg, lanes, source_override=source_override)
         for lane in lanes:
@@ -801,11 +1118,12 @@ def encode_multilane_with_vmaf(
                     ref_scale=(lane.width, lane.height) if lane.width and lane.height else None,
                 )
             br = probe_bitrate(cfg, lane.output_path) if ok else 0.0
-            outcomes[lane.label] = {
+            outcomes[lane.output_path] = {
                 "encode_ok":    ok,
                 "vmaf":         vmaf_data.get("vmaf"),
                 "psnr":         vmaf_data.get("psnr"),
                 "ssim":         vmaf_data.get("ssim"),
+                "psnr_frames":  vmaf_data.get("psnr_frames", []),
                 "bitrate_kbps": br,
             }
         return outcomes
@@ -821,6 +1139,16 @@ def encode_multilane_with_vmaf(
                 vmaf_data = parse_vmaf_log(lane.vmaf_log_path)
             except Exception as e:
                 log.warning("Could not parse VMAF log %s: %s", lane.vmaf_log_path, e)
+        if separate_metrics:
+            psnr_stats, ssim_stats = stats_by_path.get(lane.output_path, ("", ""))
+            vmaf_data = _merge_stats_metrics(
+                vmaf_data,
+                psnr_stats if cfg.enable_psnr else "",
+                ssim_stats if cfg.enable_ssim else "",
+            )
+        for stats_path in stats_by_path.get(lane.output_path, ("", "")):
+            if stats_path:
+                _safe_remove(stats_path)
 
         br = probe_bitrate(cfg, lane.output_path) if encode_ok else 0.0
 
@@ -833,11 +1161,12 @@ def encode_multilane_with_vmaf(
             br,
         )
 
-        outcomes[lane.label] = {
+        outcomes[lane.output_path] = {
             "encode_ok":    encode_ok,
             "vmaf":         vmaf_score,
             "psnr":         vmaf_data.get("psnr"),
             "ssim":         vmaf_data.get("ssim"),
+            "psnr_frames":  vmaf_data.get("psnr_frames", []),
             "bitrate_kbps": br,
         }
 
@@ -1176,6 +1505,10 @@ def run_ffmpeg_metrics(
       are internally consistent — which is what the optimizer needs.
     """
     ref_path = reference_override or cfg.reference
+    psnr_stats = f"{json_out}.psnr.stats"
+    ssim_stats = f"{json_out}.ssim.stats"
+    _safe_remove(psnr_stats)
+    _safe_remove(ssim_stats)
 
     # Two-step PQ → linear → BT.709 normalisation (used only for HDR sources).
     normalise = (
@@ -1219,22 +1552,28 @@ def run_ffmpeg_metrics(
             ref_pre_filter = f"trim=start_frame={start_frame}:end_frame={end_frame}"
             dist_pre_filter = f"trim=end_frame={frame_count}"
 
-    def _vmaf_filter(filter_name: str, include_model: bool) -> str:
+    def _vmaf_filter(
+        filter_name: str,
+        include_model: bool,
+        include_features: bool = True,
+    ) -> str:
         opts = "log_fmt=json:log_path={log}".format(log=_filter_path(json_out))
         if include_model and cfg.vmaf_model:
             opts += f":model=path={_filter_path(cfg.vmaf_model)}"
         metric_features = []
-        if cfg.enable_psnr:
-            metric_features.append("name=psnr")
-        if cfg.enable_ssim:
-            metric_features.append("name=float_ssim")
+        if include_features:
+            if cfg.enable_psnr:
+                metric_features.append("name=psnr")
+            if cfg.enable_ssim:
+                metric_features.append("name=float_ssim")
         if metric_features:
             opts += ":feature=" + "|".join(metric_features)
         return f"{filter_name}={opts}"
 
-    def _build_fc(vmaf_filter: str, cuda: bool) -> str:
+    def _build_fc(vmaf_filter: str, cuda: bool, separate_metrics: bool = False) -> tuple:
         upload = ",hwupload_cuda" if cuda else ""
         parts = []
+        maps = []
         ref_steps = [s for s in (ref_pre_filter, scale_ref) if s]
         if ref_steps:
             parts.append(f"[1:v]{','.join(ref_steps)}[ref_in]")
@@ -1253,8 +1592,26 @@ def run_ffmpeg_metrics(
             parts.append(f"[dist_n][ref_n]{vmaf_filter}")
         else:
             bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
-            if bit_depth > 8:
-                to8 = "format=yuv420p"
+            to8 = "format=yuv420p" if bit_depth > 8 else ""
+            if separate_metrics:
+                # CUDA VMAF + independent CPU PSNR/SSIM branches.
+                prep = f"{to8}," if to8 else ""
+                parts.append(f"{dist_label}{prep}split=2[dist_v][dist_m]")
+                parts.append(f"{ref_label}{prep}split=2[ref_v][ref_m]")
+                parts.append("[dist_v]hwupload_cuda[dist_c]")
+                parts.append("[ref_v]hwupload_cuda[ref_c]")
+                parts.append(f"[dist_c][ref_c]{vmaf_filter}[vmaf_out]")
+                maps.append("[vmaf_out]")
+                metric_parts, metric_maps = _build_cpu_metric_filter_parts(
+                    "[dist_m]", "[ref_m]",
+                    need_psnr=cfg.enable_psnr,
+                    need_ssim=cfg.enable_ssim,
+                    psnr_stats=psnr_stats,
+                    ssim_stats=ssim_stats,
+                )
+                parts.extend(metric_parts)
+                maps.extend(metric_maps)
+            elif bit_depth > 8:
                 parts.append(f"{dist_label}{to8}{upload}[dist_8]")
                 parts.append(f"{ref_label}{to8}{upload}[ref_8]")
                 parts.append(f"[dist_8][ref_8]{vmaf_filter}")
@@ -1264,27 +1621,45 @@ def run_ffmpeg_metrics(
                 parts.append(f"[dist_c][ref_c]{vmaf_filter}")
             else:
                 parts.append(f"{dist_label}{ref_label}{vmaf_filter}")
-        return ";".join(parts)
+        return ";".join(parts), maps
 
     use_cuda = _use_vmaf_cuda(cfg)
     filter_name = "libvmaf_cuda" if use_cuda else "libvmaf"
-    filter_complex = _build_fc(_vmaf_filter(filter_name, True), use_cuda)
+    separate_metrics = use_cuda and (cfg.enable_psnr or cfg.enable_ssim)
+    filter_complex, maps = _build_fc(
+        _vmaf_filter(filter_name, True, include_features=not separate_metrics),
+        use_cuda,
+        separate_metrics=separate_metrics,
+    )
     if cfg.hdr_vmaf_normalise:
         log.info("Running FFmpeg VMAF metrics (HDR PQ→linear→BT.709 normalisation) …")
     else:
         log.info("Running FFmpeg VMAF metrics%s …", " [CUDA]" if use_cuda else "")
 
-    def _run_vmaf_cmd(fc: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [cfg.ffmpeg_path, "-y",
-             "-i", distorted_path,
-             *ref_input_args,
-             "-filter_complex", fc,
-             "-f", "null", "-"],
-            capture_output=True, text=True,
-        )
+    thread_total = _thread_total(cfg)
+    if thread_total:
+        dec_threads = max(1, thread_total // 4)
+        filt_threads = max(1, thread_total - 2 * dec_threads)
+    else:
+        dec_threads = filt_threads = None
 
-    result = _run_vmaf_cmd(filter_complex)
+    def _run_vmaf_cmd(fc: str, out_maps=(), cuda: bool = False) -> subprocess.CompletedProcess:
+        cmd = [cfg.ffmpeg_path, "-y"]
+        if cuda:
+            # Share one CUDA device context across all hwupload_cuda instances
+            # in the filtergraph instead of creating one per filter.
+            cmd += ["-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu"]
+        if filt_threads:
+            cmd += ["-filter_complex_threads", str(filt_threads)]
+        cmd += _with_input_threads(["-i", distorted_path], dec_threads)
+        cmd += _with_input_threads(ref_input_args, dec_threads)
+        cmd += ["-filter_complex", fc]
+        for m in out_maps:
+            cmd += ["-map", m]
+        cmd += ["-f", "null", "-"]
+        return _run_ffmpeg_guarded(cmd, cfg, hw_gate=False, cuda_gate=cuda)
+
+    result = _run_vmaf_cmd(filter_complex, maps, cuda=use_cuda)
 
     # CUDA path failed (driver/filter issue) → retry with CPU libvmaf.
     if result.returncode != 0 and use_cuda:
@@ -1293,10 +1668,18 @@ def run_ffmpeg_metrics(
             result.returncode,
         )
         log.debug("FFmpeg stderr:\n%s", result.stderr[-2000:])
+        _mark_vmaf_cuda_failed(cfg.ffmpeg_path, f"returncode={result.returncode}")
         use_cuda = False
+        separate_metrics = False
         filter_name = "libvmaf"
-        filter_complex = _build_fc(_vmaf_filter(filter_name, True), False)
-        result = _run_vmaf_cmd(filter_complex)
+        _safe_remove(psnr_stats)
+        _safe_remove(ssim_stats)
+        filter_complex, maps = _build_fc(
+            _vmaf_filter(filter_name, True, include_features=True),
+            False,
+            separate_metrics=False,
+        )
+        result = _run_vmaf_cmd(filter_complex, maps)
 
     # If the run failed AND we used an explicit model path, retry without it.
     # This catches libvmaf version-mismatch errors (e.g. FFmpeg linked against
@@ -1316,19 +1699,39 @@ def run_ffmpeg_metrics(
                 "('ffmpeg -version | grep libvmaf' vs 'brew list libvmaf')."
             )
             # Rebuild filter without model_path in libvmaf opts
-            lv_fallback = _vmaf_filter(filter_name, include_model=False)
-            fc_fallback = _build_fc(lv_fallback, use_cuda)
-            result = _run_vmaf_cmd(fc_fallback)
+            _safe_remove(psnr_stats)
+            _safe_remove(ssim_stats)
+            lv_fallback = _vmaf_filter(
+                filter_name, include_model=False,
+                include_features=not separate_metrics,
+            )
+            fc_fallback, maps = _build_fc(
+                lv_fallback, use_cuda, separate_metrics=separate_metrics,
+            )
+            result = _run_vmaf_cmd(fc_fallback, maps, cuda=use_cuda)
 
     if result.returncode != 0:
+        _safe_remove(psnr_stats)
+        _safe_remove(ssim_stats)
         log.error("FFmpeg VMAF failed:\n%s", result.stderr)
         return {}
 
     if not os.path.exists(json_out):
+        _safe_remove(psnr_stats)
+        _safe_remove(ssim_stats)
         log.error("VMAF log not created at %s", json_out)
         return {}
 
-    return parse_vmaf_log(json_out)
+    out = parse_vmaf_log(json_out)
+    if separate_metrics:
+        out = _merge_stats_metrics(
+            out,
+            psnr_stats if cfg.enable_psnr else "",
+            ssim_stats if cfg.enable_ssim else "",
+        )
+    _safe_remove(psnr_stats)
+    _safe_remove(ssim_stats)
+    return out
 
 
 def parse_vmaf_log(json_path: str) -> dict:
@@ -1746,14 +2149,23 @@ def _resolve_pix_fmt(color_meta: dict, codec: str, force_pix_fmt: str = "") -> l
     bit_depth = (color_meta or {}).get("bit_depth", 8)
 
     if bit_depth >= 10:
-        if codec in ("libx264", "h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_amf"):
+        hw_h264 = ("h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_amf")
+        if codec in hw_h264:
             log.warning(
-                "Source is %d-bit but codec is %s (H.264 High 10 profile). "
+                "Source is %d-bit but hardware H.264 encoder %s does not reliably "
+                "support 10-bit output; forcing 8-bit yuv420p. Use --codec libx265 "
+                "or an HEVC hardware backend to preserve HDR.",
+                bit_depth, codec,
+            )
+            return ["-pix_fmt", "yuv420p"]
+        if codec == "libx264":
+            log.warning(
+                "Source is %d-bit but codec is libx264 (H.264 High 10 profile). "
                 "macOS QuickTime/Finder CANNOT preview H.264 High 10 — VideoToolbox only "
                 "decodes H.264 up to the High (8-bit) profile. "
                 "Switch to --codec libx265 (or hevc_videotoolbox) to preserve HDR and get "
                 "Finder preview, or use --pix-fmt yuv420p to downgrade to 8-bit SDR.",
-                bit_depth, codec,
+                bit_depth,
             )
         return ["-pix_fmt", "yuv420p10le"]
 
@@ -2085,8 +2497,8 @@ def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
         enc_ok = encode_multilane(cfg, lanes)
         outcomes = {}
         for lane in lanes:
-            ok = bool(enc_ok.get(lane.label))
-            outcomes[lane.label] = {
+            ok = bool(enc_ok.get(lane.output_path))
+            outcomes[lane.output_path] = {
                 "encode_ok":    ok,
                 "vmaf":         None,
                 "psnr":         None,
@@ -2096,7 +2508,7 @@ def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
 
     results: list[QualityResult] = []
     for lane, (mode, value, label, enc_path, vmaf_log) in zip(lanes, lane_meta):
-        outcome = outcomes.get(lane.label, {})
+        outcome = outcomes.get(enc_path, {})
         ok = outcome.get("encode_ok", False)
         if not ok:
             log.warning("Skipping %s (encode failed)", label)
@@ -2126,7 +2538,7 @@ def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
             result.psnr = metrics.get("psnr") if metrics.get("psnr") is not None else outcome.get("psnr")
             result.ssim = metrics.get("ssim") if metrics.get("ssim") is not None else outcome.get("ssim")
             result.vmaf_frames = metrics.get("vmaf_frames", [])
-            result.psnr_frames = metrics.get("psnr_frames", [])
+            result.psnr_frames = metrics.get("psnr_frames") or outcome.get("psnr_frames", [])
 
         # AVQT
         if cfg.enable_avqt and enc_exists:
@@ -2232,11 +2644,16 @@ def encode_chunk_final(
 
     hw = cfg.hw_accel
     encoder = _resolve_encoder(cfg.codec, hw)
+    dec_threads, filt_threads, lane_threads = _thread_plan(cfg, 1)
 
     def _encode_cmd(seek_time: float, duration: float) -> list[str]:
         """Shared FFmpeg encode command fragment (no keyframe / frame-count flags)."""
         cmd = [cfg.ffmpeg_path, "-y"]
+        if filt_threads:
+            cmd += ["-filter_threads", str(filt_threads)]
         cmd += _hwaccel_flags(hw)
+        if dec_threads and hw == "none":
+            cmd += ["-threads", str(dec_threads)]
         cmd += ["-ss", str(seek_time),
                 "-i", cfg.reference,
                 "-t", str(duration),
@@ -2248,11 +2665,11 @@ def encode_chunk_final(
         cmd += _build_color_flags(cfg.color_meta, encoder, cfg.preserve_hdr)
         # -forced_idr 1 promotes forced I-frames to true IDRs so each segment
         # fully resets decoder state — required for clean concat demuxer output.
-        # This is a *private encoder option* only understood by nvenc and qsv
-        # hardware encoders.  Software encoders (libx264, libx265) and
+        # This is a *private encoder option* only understood by nvenc, qsv and
+        # amf hardware encoders.  Software encoders (libx264, libx265) and
         # VideoToolbox already produce IDRs from force_key_frames by default;
         # passing -forced_idr to them triggers "Unrecognized option" and aborts.
-        if hw in ("nvenc", "qsv"):
+        if hw in ("nvenc", "qsv", "amf"):
             cmd += ["-forced_idr", "1"]
         if cfg.keyframe_interval > 0:
             cmd += ["-g", str(cfg.keyframe_interval)]
@@ -2260,6 +2677,8 @@ def encode_chunk_final(
                 cmd += ["-keyint_min", str(cfg.keyframe_interval)]
         if cfg.threads > 0:
             cmd += ["-threads", str(cfg.threads)]
+        elif lane_threads and not _is_hw_encoder(encoder):
+            cmd += ["-threads", str(lane_threads)]
         # Exact PTS timing: use fps_num as the MP4 timescale so each frame
         # occupies exactly fps_den ticks with no rounding.  For 59.94 fps
         # (60000/1001) this avoids the ~1 ms/frame drift that occurs when
@@ -2286,7 +2705,7 @@ def encode_chunk_final(
 
         log.info("[Chunk %04d] No-preroll encode: %d frames from %.3fs",
                  chunk.index, chunk.frame_count, chunk.start_time)
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True)
         if result.returncode != 0:
             log.error("No-preroll encode failed:\n%s", result.stderr)
             return ""
@@ -2312,14 +2731,14 @@ def encode_chunk_final(
     log.info("[Chunk %04d] Context encode: %d preroll frames from %.3fs (IDR @ frame %d)",
              chunk.index, chunk.preroll_frames, chunk.context_start_time,
              chunk.preroll_frames)
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True)
 
     if result.returncode != 0:
         log.error("Context encode failed — falling back to no-preroll:\n%s", result.stderr)
         _safe_remove(temp_path)
         # Fallback: encode without pre-roll (cold start, but frame-exact output).
         cmd2 = _encode_cmd(chunk.start_time, chunk.duration) + _no_preroll_tail + [out_path]
-        result2 = subprocess.run(cmd2, capture_output=True, text=True)
+        result2 = _run_ffmpeg_guarded(cmd2, cfg, hw_gate=True)
         if result2.returncode != 0:
             log.error("No-preroll fallback also failed:\n%s", result2.stderr)
             return ""
@@ -2419,16 +2838,29 @@ def extract_shot_features(chunk: ChunkInfo, cfg: EvalConfig) -> dict:
     def _mean(lst):
         return sum(lst) / len(lst) if lst else None
 
+    thread_total = _thread_total(cfg)
+    if thread_total:
+        dec_threads = max(1, thread_total // 4)
+        filt_threads = max(1, thread_total - dec_threads)
+    else:
+        dec_threads = filt_threads = None
+
+    def _feature_cmd(vf: str) -> list:
+        cmd = [cfg.ffmpeg_path]
+        if filt_threads:
+            cmd += ["-filter_threads", str(filt_threads)]
+        cmd += ["-ss", str(chunk.start_time), "-t", str(chunk.duration)]
+        if dec_threads:
+            cmd += ["-threads", str(dec_threads)]
+        cmd += ["-i", chunk.source_path, "-vf", vf, "-f", "null", "-"]
+        return cmd
+
     # ── Pass 1: base signalstats — TI + mean luma + dynamic range ─────────────
     # metadata=mode=print:file=- writes per-frame stats to stdout (FFmpeg 7+).
     # source_path is always the original full reference; -ss/-t restricts to
     # this chunk's time window so we don't analyse the whole file.
     r1 = subprocess.run(
-        [cfg.ffmpeg_path,
-         "-ss", str(chunk.start_time), "-t", str(chunk.duration),
-         "-i", chunk.source_path,
-         "-vf", "signalstats,metadata=mode=print:file=-",
-         "-f", "null", "-"],
+        _feature_cmd("signalstats,metadata=mode=print:file=-"),
         capture_output=True, text=True,
     )
     p1 = _parse_metadata(r1.stdout)
@@ -2444,11 +2876,7 @@ def extract_shot_features(chunk: ChunkInfo, cfg: EvalConfig) -> dict:
     # luma plane only (consistent with the ITU-R BT.1683 SI definition which
     # computes std-dev of the Sobel-filtered luma frame; mean is a practical proxy).
     r2 = subprocess.run(
-        [cfg.ffmpeg_path,
-         "-ss", str(chunk.start_time), "-t", str(chunk.duration),
-         "-i", chunk.source_path,
-         "-vf", "format=gray,sobel,signalstats,metadata=mode=print:file=-",
-         "-f", "null", "-"],
+        _feature_cmd("format=gray,sobel,signalstats,metadata=mode=print:file=-"),
         capture_output=True, text=True,
     )
     p2 = _parse_metadata(r2.stdout)
@@ -2495,13 +2923,19 @@ def _process_chunk(
 
     # Extract approximate stream-copy reference for quality sweep.
     # Boundary drift here is fine — sweep CRF selection is a relative comparison.
-    split_chunk(cfg, chunk.start_time, chunk.end_time, sweep_ref)
+    if not split_chunk(cfg, chunk.start_time, chunk.end_time, sweep_ref):
+        log.error("[Chunk %04d] Sweep reference extraction failed; skipping chunk.",
+                  chunk.index)
+        _safe_remove(sweep_ref)
+        return ChunkOptimResult(chunk=chunk, final_encoded_path="", bitrate_kbps=0.0)
 
-    chunk_cfg = copy.copy(cfg)
+    chunk_cfg = copy.deepcopy(cfg)
     chunk_cfg.reference    = sweep_ref
     chunk_cfg.output_dir   = sweep_dir
     chunk_cfg.keep_encoded = False
-    chunk_cfg.parallel_jobs = 1   # outer pool already parallelises across chunks
+    # Outer pool parallelises chunks; keep the outer job count as the CPU
+    # thread-budget divisor (run_pipeline itself does not spawn workers).
+    chunk_cfg.parallel_jobs = max(1, int(cfg.parallel_jobs or 1))
 
     # Propagate HDR settings explicitly — stream-copy chunk files often drop
     # color_trc metadata so _auto_configure_metrics would fail to re-detect HDR.
@@ -2680,6 +3114,20 @@ def run_dynamic_optimizer(
     """
     _setup_run_dirs(cfg, do_cfg)
     _init_run_config(cfg)
+    if cfg.parallel_jobs > 1 and _use_vmaf_cuda(cfg):
+        gate_limit = max(1, cfg.vmaf_cuda_jobs)
+        log.info(
+            "VMAF CUDA gate: max %d concurrent measurement process(es) (--jobs=%d).",
+            gate_limit, cfg.parallel_jobs,
+        )
+        if gate_limit < cfg.parallel_jobs:
+            log.warning(
+                "VMAF CUDA gate (%d) < --jobs (%d): in-loop CUDA sweeps are bound "
+                "to the encode command, so chunk sweeps will serialize on the gate. "
+                "Raise --vmaf-cuda-jobs (VRAM permitting) or use --vmaf-accel cpu "
+                "for full CPU parallelism.",
+                gate_limit, cfg.parallel_jobs,
+            )
 
     # ── 1. Shot boundary detection ────────────────────────────────────────────
     log.info("=== Dynamic Optimizer: Shot Detection (%s) ===", do_cfg.detector)
@@ -2708,7 +3156,18 @@ def run_dynamic_optimizer(
             for chunk in chunks
         }
         for future in as_completed(futures):
-            cr = future.result()
+            failed_chunk = futures[future]
+            try:
+                cr = future.result()
+            except Exception as exc:
+                log.exception(
+                    "[Chunk %04d] Unhandled error: %s", failed_chunk.index, exc,
+                )
+                cr = ChunkOptimResult(
+                    chunk=failed_chunk,
+                    final_encoded_path="",
+                    bitrate_kbps=0.0,
+                )
             if cr is not None:
                 chunk_results.append(cr)
 
@@ -3177,6 +3636,74 @@ class TitleBudgetAllocator:
         return assignments
 
 
+def _process_learned_chunk(
+    chunk: ChunkInfo,
+    feats: dict,
+    crf_val: int,
+    model: "RDCurveModel",
+    cfg: EvalConfig,
+    do_cfg: DynamicOptimizerConfig,
+) -> ChunkOptimResult:
+    """Encode one chunk at its predicted CRF and measure frame-exact quality."""
+    pred_vmaf = model.predict_vmaf(feats, crf_val)
+
+    predicted_optimal = QualityResult(
+        label=f"crf{crf_val}",
+        bitrate_kbps=model.predict_rate_kbps(feats, crf_val) or 0.0,
+        crf=crf_val,
+    )
+
+    log.info(
+        "[Chunk %04d] Encoding at predicted CRF %d  (predicted VMAF %.1f)",
+        chunk.index, crf_val, pred_vmaf if pred_vmaf is not None else 0.0,
+    )
+    final_path = encode_chunk_final(chunk, predicted_optimal, cfg, do_cfg)
+
+    vmaf_json = os.path.join(
+        do_cfg.chunk_dir, f"chunk_{chunk.index:04d}_final_vmaf.json"
+    )
+    final_metrics: dict = {}
+    if final_path and (cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim):
+        chunk_cfg = copy.deepcopy(cfg)
+        chunk_cfg.hdr_vmaf_normalise = cfg.hdr_vmaf_normalise
+        chunk_cfg.hdr_vmaf_normalise_locked = True
+        final_metrics = run_ffmpeg_metrics(
+            chunk_cfg, final_path, vmaf_json,
+            reference_override=cfg.reference,
+            ref_frame_range=(chunk.start_frame, chunk.end_frame),
+        )
+
+    actual_vmaf = final_metrics.get("vmaf")
+    actual_br = probe_bitrate(cfg, final_path) if final_path else 0.0
+
+    if actual_vmaf is not None and pred_vmaf is not None:
+        err = actual_vmaf - pred_vmaf
+        log.info(
+            "[Chunk %04d] Done  CRF=%d  pred_VMAF=%.2f  actual_VMAF=%.2f  "
+            "error=%+.2f  BR=%.0f kbps",
+            chunk.index, crf_val, pred_vmaf, actual_vmaf, err, actual_br,
+        )
+    else:
+        log.info(
+            "[Chunk %04d] Done  CRF=%d  actual_VMAF=%s  BR=%.0f kbps",
+            chunk.index, crf_val,
+            f"{actual_vmaf:.2f}" if actual_vmaf is not None else "N/A",
+            actual_br,
+        )
+
+    return ChunkOptimResult(
+        chunk=chunk,
+        sweep_results=[],            # no sweep in predict mode
+        optimal=predicted_optimal,
+        final_encoded_path=final_path,
+        vmaf=actual_vmaf,
+        psnr=final_metrics.get("psnr"),
+        bitrate_kbps=actual_br,
+        features=feats,
+        predicted_vmaf=pred_vmaf,
+    )
+
+
 def run_learned_controller(
     cfg: EvalConfig,
     do_cfg: DynamicOptimizerConfig,
@@ -3216,10 +3743,30 @@ def run_learned_controller(
 
     # ── 3. Cheap feature extraction (no encode) ───────────────────────────────
     log.info("Extracting shot features (signalstats) …")
-    chunk_features: list[dict] = []
-    for chunk in chunks:
-        feats = extract_shot_features(chunk, cfg)
-        chunk_features.append(feats)
+    feats_by_index: dict = {}
+    with ThreadPoolExecutor(max_workers=max(1, cfg.parallel_jobs)) as executor:
+        feature_futures = {
+            executor.submit(extract_shot_features, chunk, cfg): chunk
+            for chunk in chunks
+        }
+        for future in as_completed(feature_futures):
+            chunk = feature_futures[future]
+            try:
+                feats_by_index[chunk.index] = future.result()
+            except Exception as exc:
+                log.exception(
+                    "[Chunk %04d] Feature extraction failed: %s", chunk.index, exc,
+                )
+                feats_by_index[chunk.index] = {
+                    "chunk_index": chunk.index,
+                    "start_time":  round(chunk.start_time, 4),
+                    "end_time":    round(chunk.end_time, 4),
+                    "duration":    round(chunk.duration, 4),
+                    "frame_count": chunk.frame_count,
+                    "si": None, "ti": None, "mean_luma": None, "luma_range": None,
+                }
+    chunk_features: list[dict] = [feats_by_index[c.index] for c in chunks]
+    for chunk, feats in zip(chunks, chunk_features):
         log.info(
             "  [Chunk %04d] SI=%.1f  TI=%.1f  luma=%.1f  dur=%.2fs",
             chunk.index,
@@ -3250,76 +3797,34 @@ def run_learned_controller(
 
     # ── 5. One encode per chunk at the predicted CRF ──────────────────────────
     chunk_results: list[ChunkOptimResult] = []
-    for chunk, feats in zip(chunks, chunk_features):
-        crf_val = crf_assignments.get(chunk.index, DEFAULT_CRF)
-
-        # Capture the model's VMAF prediction *before* encoding so we can
-        # compare it to the measured result later (prediction accuracy report).
-        pred_vmaf = model.predict_vmaf(feats, crf_val)
-
-        # Build a synthetic QualityResult so encode_chunk_final() has its interface
-        predicted_optimal = QualityResult(
-            label=f"crf{crf_val}",
-            bitrate_kbps=model.predict_rate_kbps(feats, crf_val) or 0.0,
-            crf=crf_val,
-        )
-
-        log.info(
-            "[Chunk %04d] Encoding at predicted CRF %d  (predicted VMAF %.1f)",
-            chunk.index, crf_val, pred_vmaf if pred_vmaf is not None else 0.0,
-        )
-        final_path = encode_chunk_final(chunk, predicted_optimal, cfg, do_cfg)
-
-        # Measure actual quality of the predicted-CRF encode.
-        # Extract a stream-copy reference clip for this chunk so the VMAF filter
-        # compares the encoded frames against the matching source frames
-        # (not against the start of the full original file).
-        vmaf_json = os.path.join(
-            do_cfg.chunk_dir, f"chunk_{chunk.index:04d}_final_vmaf.json"
-        )
-        final_metrics: dict = {}
-        if cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim:
-            ref_clip = os.path.join(do_cfg.chunk_dir,
-                                    f"chunk_{chunk.index:04d}_lc_ref.mp4")
-            split_chunk(cfg, chunk.start_time, chunk.end_time, ref_clip)
-            chunk_cfg = copy.copy(cfg)
-            chunk_cfg.reference             = ref_clip
-            chunk_cfg.hdr_vmaf_normalise    = cfg.hdr_vmaf_normalise
-            chunk_cfg.hdr_vmaf_normalise_locked = True
-            chunk_cfg.color_meta            = cfg.color_meta
-            final_metrics = run_ffmpeg_metrics(chunk_cfg, final_path, vmaf_json)
-            _safe_remove(ref_clip)
-
-        actual_vmaf = final_metrics.get("vmaf")
-        actual_br   = probe_bitrate(cfg, final_path)
-
-        # Per-chunk prediction error (positive = model was too conservative / under-predicted)
-        if actual_vmaf is not None and pred_vmaf is not None:
-            err = actual_vmaf - pred_vmaf
-            log.info(
-                "[Chunk %04d] Done  CRF=%d  pred_VMAF=%.2f  actual_VMAF=%.2f  "
-                "error=%+.2f  BR=%.0f kbps",
-                chunk.index, crf_val, pred_vmaf, actual_vmaf, err, actual_br,
-            )
-        else:
-            log.info(
-                "[Chunk %04d] Done  CRF=%d  actual_VMAF=%s  BR=%.0f kbps",
-                chunk.index, crf_val,
-                f"{actual_vmaf:.2f}" if actual_vmaf is not None else "N/A",
-                actual_br,
-            )
-
-        chunk_results.append(ChunkOptimResult(
-            chunk=chunk,
-            sweep_results=[],            # no sweep in predict mode
-            optimal=predicted_optimal,
-            final_encoded_path=final_path,
-            vmaf=actual_vmaf,
-            psnr=final_metrics.get("psnr"),
-            bitrate_kbps=actual_br,
-            features=feats,
-            predicted_vmaf=pred_vmaf,
-        ))
+    with ThreadPoolExecutor(max_workers=max(1, cfg.parallel_jobs)) as executor:
+        futures = {
+            executor.submit(
+                _process_learned_chunk,
+                chunk,
+                feats,
+                crf_assignments.get(chunk.index, DEFAULT_CRF),
+                model,
+                cfg,
+                do_cfg,
+            ): chunk
+            for chunk, feats in zip(chunks, chunk_features)
+        }
+        for future in as_completed(futures):
+            failed_chunk = futures[future]
+            try:
+                cr = future.result()
+            except Exception as exc:
+                log.exception(
+                    "[Chunk %04d] Learned-controller encode failed: %s",
+                    failed_chunk.index, exc,
+                )
+                cr = ChunkOptimResult(
+                    chunk=failed_chunk,
+                    final_encoded_path="",
+                    bitrate_kbps=0.0,
+                )
+            chunk_results.append(cr)
 
     chunk_results.sort(key=lambda cr: cr.chunk.index)
 
@@ -3521,6 +4026,13 @@ NVENC_PRESET_MAP = {
     "slow":      "p5", "slower":    "p6", "veryslow": "p7",
 }
 
+# AMF's -preset is an integer enum in FFmpeg (0=speed, 1=balanced, 2=quality)
+AMF_PRESET_MAP = {
+    "ultrafast": "0", "superfast": "0", "veryfast": "0",
+    "faster":    "0", "fast":      "0", "medium":   "1",
+    "slow":      "2", "slower":    "2", "veryslow": "2",
+}
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Codec Profile Table
@@ -3609,12 +4121,28 @@ CODEC_PROFILES = {
 }
 
 
+def _validate_hw_accel_support(sw_codec: str, hw: str) -> None:
+    """Raise ValueError if hw backend has no hardware encoder for sw_codec."""
+    if not hw or hw == "none":
+        return
+    if sw_codec not in CODEC_PROFILES:
+        raise ValueError(f"Unknown codec '{sw_codec}'")
+    variants = CODEC_PROFILES[sw_codec].get("hw_variants", {})
+    if hw not in variants:
+        supported = ", ".join(sorted(variants)) or "none"
+        raise ValueError(
+            f"--hw-accel {hw} is not supported for codec {sw_codec} "
+            f"(supported hardware backends for {sw_codec}: {supported}; "
+            f"or use --hw-accel none)."
+        )
+
+
 def _resolve_encoder(sw_codec: str, hw: str) -> str:
     """Return the actual FFmpeg encoder name for a (software codec, hw backend) pair."""
-    if hw == "none":
+    if hw == "none" or not hw:
         return sw_codec
-    profile = CODEC_PROFILES.get(sw_codec, {})
-    return profile.get("hw_variants", {}).get(hw, sw_codec)
+    _validate_hw_accel_support(sw_codec, hw)
+    return CODEC_PROFILES[sw_codec]["hw_variants"][hw]
 
 
 def _quality_flags(
@@ -3629,6 +4157,9 @@ def _quality_flags(
             return ["-cq", str(crf)]
         if hw == "qsv":
             return ["-global_quality", str(crf)]
+        if hw == "amf":
+            q = max(0, min(51, int(crf)))
+            return ["-rc", "cqp", "-qp_i", str(q), "-qp_p", str(q), "-qp_b", str(q)]
         flags = ["-crf", str(crf)]
         flags += CODEC_PROFILES.get(sw_codec, {}).get("extra_crf_flags", [])
         return flags
@@ -3643,6 +4174,8 @@ def _preset_flags(sw_codec: str, hw: str, preset: str) -> list:
         return []   # VideoToolbox has no preset knob
     if hw == "nvenc":
         return ["-preset", NVENC_PRESET_MAP.get(preset, "p4")]
+    if hw == "amf":
+        return ["-preset", AMF_PRESET_MAP.get(preset, "1")]
     profile = CODEC_PROFILES.get(sw_codec, {})
     flag_name = profile.get("preset_flag")
     if flag_name is None:
@@ -3657,9 +4190,17 @@ def _hwaccel_flags(hw: str) -> list:
     if hw == "videotoolbox":
         return ["-hwaccel", "videotoolbox"]
     if hw == "nvenc":
-        return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        # Decode on GPU but let FFmpeg download frames back to system memory:
+        # -hwaccel_output_format cuda keeps frames on the GPU, which breaks
+        # software filter_complex graphs (split/scale/format/zscale) and the
+        # loopback VMAF graph.  nvenc accepts software frames and uploads
+        # internally.
+        return ["-hwaccel", "cuda"]
     if hw == "qsv":
-        return ["-hwaccel", "qsv", "-hwaccel_output_format", "qsv"]
+        # Same as nvenc: decode via QSV but download frames to system memory
+        # so software filter_complex graphs and loopback VMAF work; qsv
+        # encoders accept software frames and upload internally.
+        return ["-hwaccel", "qsv"]
     return []
 
 
@@ -3738,7 +4279,8 @@ def _find_vmaf_model(color_meta: dict) -> str:
 
 def _validate_vmaf_model(ffmpeg_path: str, model_path: str) -> bool:
     import tempfile
-    tmp_log = os.path.join(tempfile.gettempdir(), "_vmaf_validate_tmp.json")
+    fd, tmp_log = tempfile.mkstemp(prefix="_vmaf_validate_", suffix=".json")
+    os.close(fd)
     cmd = [
         ffmpeg_path, "-hide_banner", "-loglevel", "error",
         "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=0.1",
@@ -3777,7 +4319,8 @@ def _auto_configure_metrics(cfg: EvalConfig) -> None:
     meta = cfg.color_meta or {}
 
     # ── VMAF model ────────────────────────────────────────────────────────────
-    if not cfg.vmaf_model:
+    if not cfg.vmaf_model and not cfg.vmaf_model_auto_done:
+        cfg.vmaf_model_auto_done = True
         model_path = _find_vmaf_model(meta)
         if model_path:
             res_tag = "4K" if meta.get("height", 0) >= 2160 else "HD"
@@ -3929,10 +4472,12 @@ def write_run_manifest(
         "codec":             cfg.codec,
         "preset":            cfg.preset,
         "hw_accel":          cfg.hw_accel,
+        "hw_encoder_jobs":   cfg.hw_encoder_jobs,
         "parallel_jobs":     cfg.parallel_jobs,
         "threads":           cfg.threads,
         "vmaf_model":        cfg.vmaf_model or "FFmpeg built-in default",
         "vmaf_accel":        "cuda" if _use_vmaf_cuda(cfg) else "cpu",
+        "vmaf_cuda_jobs":    cfg.vmaf_cuda_jobs,
         "keyframe_interval": cfg.keyframe_interval,
         "force_pix_fmt":     cfg.force_pix_fmt or "auto",
         "preserve_hdr":      cfg.preserve_hdr,
@@ -4301,7 +4846,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Path to ffprobe binary (default: AVENC_FFPROBE env var, else sibling of ffmpeg, else 'ffprobe')")
     p.add_argument("--vmaf-accel", default="auto", choices=["auto", "cuda", "cpu"],
                    help="VMAF feature extraction backend: auto (CUDA if FFmpeg has "
-                        "libvmaf_cuda), cuda, or cpu")
+                        "libvmaf_cuda and source height >= 1080), cuda, or cpu. "
+                        "HDR VMAF normalisation uses CPU-only zscale and always "
+                        "forces the CPU backend.")
+    p.add_argument("--vmaf-cuda-jobs", type=int, default=1, metavar="N",
+                   help="Max concurrent libvmaf_cuda measurement processes (default 1; "
+                        "counts FFmpeg processes, not lanes within a process). "
+                        "Raise to allow more GPU concurrency with --jobs, at the risk "
+                        "of VRAM contention.")
     p.add_argument("--keep-encoded", action="store_true",
                    help="Keep encoded video files after evaluation")
     p.add_argument("--linear-scale", action="store_true",
@@ -4310,9 +4862,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Number of encoder threads (0=auto)")
     p.add_argument("--hw-accel", default="none",
                    choices=["none", "videotoolbox", "nvenc", "qsv", "amf"],
-                   help="GPU/hardware acceleration backend (videotoolbox=Apple, nvenc=NVIDIA, qsv=Intel, amf=AMD)")
+                   help="GPU/hardware acceleration backend (videotoolbox=Apple, nvenc=NVIDIA, qsv=Intel, amf=AMD). "
+                        "Combinations unsupported by the chosen codec are rejected at startup.")
+    p.add_argument("--hw-encoder-jobs", type=int, default=1, metavar="N",
+                   help="Max concurrent hardware-encoder FFmpeg processes (default 1). "
+                        "Hardware encoders have per-GPU session limits; raise carefully.")
     p.add_argument("--jobs", type=int, default=1,
-                   help="Parallel encode+evaluate workers")
+                   help="Parallel chunk workers (dynamic optimizer / learned controller). "
+                        "Ignored in standard single-sweep mode.")
     p.add_argument("--keyframe-interval", type=int, default=0, metavar="FRAMES",
                    help="Force keyframe every N frames in all encodes (-g N). "
                         "Recommended for ABR streaming: 48 for 24fps/2s, 60 for 30fps/2s. "
@@ -4396,6 +4953,8 @@ def main():
         ffprobe_path=ffprobe_path,
         vmaf_model=args.vmaf_model,
         vmaf_accel=args.vmaf_accel,
+        vmaf_cuda_jobs=args.vmaf_cuda_jobs,
+        hw_encoder_jobs=args.hw_encoder_jobs,
         keep_encoded=args.keep_encoded,
         threads=args.threads,
         hw_accel=args.hw_accel,
@@ -4439,6 +4998,12 @@ def main():
         log.info("=== Model saved → %s ===", args.train_model)
         return
 
+    try:
+        _validate_hw_accel_support(cfg.codec, cfg.hw_accel)
+    except ValueError as exc:
+        log.error("%s", exc)
+        return
+
     log.info("=== Video Quality Evaluation Pipeline ===")
     log.info("Reference : %s", cfg.reference)
     log.info("Codec     : %s (preset=%s)", cfg.codec, cfg.preset)
@@ -4457,7 +5022,8 @@ def main():
         log.info("Sweep     : Bitrates %s kbps", cfg.bitrates_kbps)
     log.info("Metrics   : VMAF=%s  PSNR=%s  SSIM=%s  AVQT=%s",
              cfg.enable_vmaf, cfg.enable_psnr, cfg.enable_ssim, cfg.enable_avqt)
-    log.info("HW Accel  : %s  Jobs=%d", cfg.hw_accel, cfg.parallel_jobs)
+    log.info("HW Accel  : %s  Jobs=%d  HW-enc-jobs=%d",
+             cfg.hw_accel, cfg.parallel_jobs, cfg.hw_encoder_jobs)
     log.info("FFmpeg    : %s", cfg.ffmpeg_path)
 
     # Shared DO config builder (used by both oracle and learned-controller modes)
@@ -4559,6 +5125,13 @@ def main():
         return
 
     # ── Standard pipeline mode ────────────────────────────────────────────────
+    if cfg.parallel_jobs > 1:
+        log.warning(
+            "--jobs=%d has no effect in standard mode (single multi-lane sweep); "
+            "use --dynamic-optimizer or --model-path for parallel chunk workers.",
+            cfg.parallel_jobs,
+        )
+        cfg.parallel_jobs = 1
     results = run_pipeline(cfg)
 
     if not results:
