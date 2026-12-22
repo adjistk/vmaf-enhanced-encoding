@@ -127,7 +127,7 @@ Input → split=14 ─┬─ encoder[CRF 16] ─┬─ output_crf16.mp4
                   └─ ...
 ```
 
-For HDR sources the PQ→linear→BT.709 normalisation chain is applied inline to both the decoded distorted output and the reference branch before libvmaf, matching the existing HDR measurement behaviour exactly. Requires FFmpeg 7.0+ with CLI loopback decoder support (`-dec` / `[dec:N]`); older builds fall back gracefully to multi-lane encode + sequential VMAF passes. The same multi-lane encoder drives the standard sweep, the dynamic optimizer's per-chunk sweep, and ladder `--encode`.
+For HDR sources the PQ→linear→BT.709 normalisation chain is applied inline to both the decoded distorted output and the reference branch before libvmaf, matching the existing HDR measurement behaviour exactly. Requires FFmpeg 7.1+ (CLI loopback decoders `-dec` / `[dec:N]` plus filtergraph chaining); older builds fall back gracefully to multi-lane encode + sequential VMAF passes. The same multi-lane encoder drives the standard sweep, the dynamic optimizer's per-chunk sweep, and ladder `--encode`.
 
 The `LaneSpec` dataclass provides the interface between oracle sweep logic and the encoder — CRF or bitrate, output path, optional VMAF log path, optional resolution override. All existing helper functions for quality flags, presets, pixel formats, and colour metadata are reused.
 

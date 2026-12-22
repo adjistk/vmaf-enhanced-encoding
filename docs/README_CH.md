@@ -127,7 +127,7 @@ Meta 在 2026 年 3 月的工程博客中描述了两个已经进入 FFmpeg 8.0 
                  └─ ...
 ```
 
-对于 HDR 源，在进入 libvmaf 之前会对解码后的失真输出和参考分支同时内联应用 PQ→线性→BT.709 归一化链，与现有 HDR 测量行为完全一致。该功能需要 FFmpeg 7.0+ 且支持 CLI loopback decoder（`-dec` / `[dec:N]`）；旧版本会优雅降级为多路编码 + 顺序 VMAF 测量。同一套多路编码器驱动标准扫描、Dynamic Optimizer 的逐分块扫描以及阶梯生成器的 `--encode`。
+对于 HDR 源，在进入 libvmaf 之前会对解码后的失真输出和参考分支同时内联应用 PQ→线性→BT.709 归一化链，与现有 HDR 测量行为完全一致。该功能需要 FFmpeg 7.1+（CLI loopback decoder `-dec` / `[dec:N]` 以及 filtergraph chaining）；旧版本会优雅降级为多路编码 + 顺序 VMAF 测量。同一套多路编码器驱动标准扫描、Dynamic Optimizer 的逐分块扫描以及阶梯生成器的 `--encode`。
 
 `LaneSpec` dataclass 提供 Oracle 扫描逻辑与编码器之间的接口 —— 包含 CRF 或码率、输出路径、可选的 VMAF 日志路径、可选的分辨率覆盖。所有现有的质量参数、预设、像素格式和色彩元数据辅助函数均被复用。
 

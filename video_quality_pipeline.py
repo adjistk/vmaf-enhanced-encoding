@@ -244,7 +244,7 @@ def encode_video(
     cmd = [cfg.ffmpeg_path, "-y"]
     if filt_threads:
         cmd += ["-filter_threads", str(filt_threads)]
-    cmd += _hwaccel_flags(hw)
+    cmd += _hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""))
     if dec_threads and hw == "none":
         cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", cfg.reference, "-c:v", encoder, "-an"]
@@ -329,9 +329,11 @@ def encode_video(
 #                    │        ref_1 ───────────────────→ [dist_1][ref_1] → libvmaf → vmaf_1.json
 #                    └─ ...
 #
-# IMPORTANT: In-loop VMAF requires FFmpeg 7.0+ for CLI loopback decoders
-# (-dec / [dec:N]).  The function checks the version and falls back to
-# encode_multilane() + sequential VMAF on older builds.
+# IMPORTANT: In-loop VMAF requires FFmpeg 7.1+ — loopback decoders (-dec /
+# [dec:N]) landed in 7.0, but this graph reuses reference labels across two
+# -filter_complex graphs, which needs filtergraph chaining (7.1+).  The
+# function checks the version and falls back to encode_multilane() +
+# sequential VMAF on older builds.
 # ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -522,9 +524,13 @@ def resolve_ffprobe_path(cli_ffprobe: str = "", ffmpeg_path: str = "") -> str:
 
 
 _VMAF_CUDA_FILTER_CACHE: dict = {}
+_VMAF_CUDA_PROBE_CACHE: dict = {}
 _VMAF_ACCEL_LOGGED: set = set()
 _CUDA_VMAF_RUNTIME_FAILED: set = set()
 _VMAF_CACHE_LOCK = threading.Lock()
+# Serialises one-time FFmpeg CUDA capability probes without blocking the
+# global cache lock while a subprocess is running.
+_VMAF_CUDA_PROBE_LOCK = threading.Lock()
 _CONCURRENCY_GATES: dict = {}
 _CONCURRENCY_GATES_LOCK = threading.Lock()
 
@@ -539,23 +545,31 @@ def _log_vmaf_once(key) -> bool:
 
 
 def _cuda_vmaf_gate(limit: int):
-    """Return a process-wide semaphore capping concurrent CUDA VMAF runs."""
-    key = ("cuda_vmaf", max(1, int(limit or 1)))
+    """Return the process-wide semaphore capping concurrent CUDA VMAF runs.
+
+    The key is per backend, not per limit: the configuration is process-wide,
+    and keying by limit would create independent semaphores (each with its own
+    allowance) if two configs carried different values.
+    """
+    key = ("cuda_vmaf",)
     with _CONCURRENCY_GATES_LOCK:
         gate = _CONCURRENCY_GATES.get(key)
         if gate is None:
-            gate = threading.BoundedSemaphore(key[1])
+            gate = threading.BoundedSemaphore(max(1, int(limit or 1)))
             _CONCURRENCY_GATES[key] = gate
         return gate
 
 
 def _hw_encoder_gate(hw: str, limit: int):
-    """Return a process-wide semaphore capping concurrent hardware-encode processes."""
-    key = ("hw_encoder", hw, max(1, int(limit or 1)))
+    """Return the process-wide semaphore capping concurrent hardware-encode processes.
+
+    Keyed per backend for the same reason as _cuda_vmaf_gate().
+    """
+    key = ("hw_encoder", hw)
     with _CONCURRENCY_GATES_LOCK:
         gate = _CONCURRENCY_GATES.get(key)
         if gate is None:
-            gate = threading.BoundedSemaphore(key[2])
+            gate = threading.BoundedSemaphore(max(1, int(limit or 1)))
             _CONCURRENCY_GATES[key] = gate
         return gate
 
@@ -588,7 +602,7 @@ def _run_ffmpeg_guarded(
         return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def _mark_vmaf_cuda_failed(ffmpeg_path: str, reason: str = "") -> None:
+def _mark_vmaf_cuda_failed(ffmpeg_path: str, reason: str = "", stderr: str = "") -> None:
     """Disable libvmaf_cuda for the rest of this process after a runtime failure."""
     with _VMAF_CACHE_LOCK:
         if ffmpeg_path in _CUDA_VMAF_RUNTIME_FAILED:
@@ -598,6 +612,57 @@ def _mark_vmaf_cuda_failed(ffmpeg_path: str, reason: str = "") -> None:
         "libvmaf_cuda runtime failure%s; disabling CUDA VMAF for the rest of this run.",
         f" ({reason})" if reason else "",
     )
+    if stderr:
+        log.warning("FFmpeg stderr (tail):\n%s", stderr.strip()[-800:])
+
+
+# Errors that indicate the VMAF model file itself could not be loaded (missing,
+# incompatible libvmaf version, unsupported feature extractor) — these are not
+# CUDA runtime failures and must not disable libvmaf_cuda for the run.
+_VMAF_MODEL_ERROR_MARKERS = (
+    "could not read model",
+    "could not parse model config",
+    "could not load libvmaf model",
+    "problem during vmaf_use_features_from_model",
+    "could not initialize feature extractor",
+    "failed to load model",
+    "invalid model",
+)
+
+# (ffmpeg_path, model_path) pairs that failed to load; future calls skip the
+# explicit model and let FFmpeg use its built-in default.
+_VMAF_MODEL_FAILED: set = set()
+
+
+def _is_vmaf_model_error(stderr: str) -> bool:
+    """Return True if FFmpeg stderr indicates a VMAF model load failure."""
+    s = (stderr or "").lower()
+    return any(m in s for m in _VMAF_MODEL_ERROR_MARKERS)
+
+
+def _mark_vmaf_model_failed(ffmpeg_path: str, model_path: str, reason: str = "") -> None:
+    """Skip the given explicit VMAF model for the rest of this process."""
+    key = (ffmpeg_path, model_path)
+    with _VMAF_CACHE_LOCK:
+        if key in _VMAF_MODEL_FAILED:
+            return
+        _VMAF_MODEL_FAILED.add(key)
+    log.warning(
+        "VMAF model '%s' failed to load%s; retrying without an explicit model "
+        "for the rest of this run.",
+        model_path, f" ({reason})" if reason else "",
+    )
+
+
+def _vmaf_model_for(cfg: "EvalConfig") -> str:
+    """Return cfg.vmaf_model unless it already failed to load in this process."""
+    model = getattr(cfg, "vmaf_model", "") or ""
+    if not model:
+        return ""
+    with _VMAF_CACHE_LOCK:
+        if (cfg.ffmpeg_path, model) in _VMAF_MODEL_FAILED:
+            return ""
+    return model
 
 
 def _ffmpeg_has_libvmaf_cuda(ffmpeg_path: str) -> bool:
@@ -605,6 +670,10 @@ def _ffmpeg_has_libvmaf_cuda(ffmpeg_path: str) -> bool:
     with _VMAF_CACHE_LOCK:
         if ffmpeg_path in _VMAF_CUDA_FILTER_CACHE:
             return _VMAF_CUDA_FILTER_CACHE[ffmpeg_path]
+    with _VMAF_CUDA_PROBE_LOCK:
+        with _VMAF_CACHE_LOCK:
+            if ffmpeg_path in _VMAF_CUDA_FILTER_CACHE:
+                return _VMAF_CUDA_FILTER_CACHE[ffmpeg_path]
         has = False
         try:
             r = subprocess.run(
@@ -617,8 +686,95 @@ def _ffmpeg_has_libvmaf_cuda(ffmpeg_path: str) -> bool:
                     break
         except Exception:
             has = False
-        _VMAF_CUDA_FILTER_CACHE[ffmpeg_path] = has
+        with _VMAF_CACHE_LOCK:
+            _VMAF_CUDA_FILTER_CACHE[ffmpeg_path] = has
         return has
+
+
+def _cuda_vmaf_probe(ffmpeg_path: str) -> dict:
+    """Probe libvmaf_cuda usability and native psnr/float_ssim support once.
+
+    Returns {"usable": bool, "native_metrics": bool}.
+      - The filter being compiled in does not prove a usable NVIDIA device /
+        driver exists; a tiny synthetic libvmaf_cuda run catches that up front
+        so parallel workers do not each fail their first CUDA measurement.
+      - Some libvmaf_cuda builds support psnr / float_ssim feature extractors
+        directly on the GPU; when they do, PSNR/SSIM need no CPU split branch.
+    """
+    with _VMAF_CACHE_LOCK:
+        cached = _VMAF_CUDA_PROBE_CACHE.get(ffmpeg_path)
+        if cached is not None:
+            return cached
+    with _VMAF_CUDA_PROBE_LOCK:
+        with _VMAF_CACHE_LOCK:
+            cached = _VMAF_CUDA_PROBE_CACHE.get(ffmpeg_path)
+            if cached is not None:
+                return cached
+
+        def _run(with_features: bool) -> tuple:
+            import tempfile
+            fd, tmp_log = tempfile.mkstemp(prefix="_vmaf_cuda_probe_", suffix=".json")
+            os.close(fd)
+            try:
+                feat = ":feature=name=psnr|name=float_ssim" if with_features else ""
+                # Non-identical inputs (noise on the reference branch):
+                # identical frames can crash libvmaf_cuda on some builds.
+                cmd = [
+                    ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y",
+                    "-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu",
+                    "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=0.2",
+                    "-f", "lavfi",
+                    "-i", "testsrc2=s=320x240:r=25:d=0.2,noise=alls=4:allf=t",
+                    "-filter_complex",
+                    "[0:v]format=yuv420p,hwupload_cuda[d];"
+                    "[1:v]format=yuv420p,hwupload_cuda[r];"
+                    f"[d][r]libvmaf_cuda=log_fmt=json:"
+                    f"log_path={_filter_path(tmp_log)}{feat}[o]",
+                    "-map", "[o]", "-f", "null", "-",
+                ]
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+                if r.returncode != 0:
+                    return False, False
+                if not with_features:
+                    return True, False
+                try:
+                    with open(tmp_log) as f:
+                        data = json.load(f)
+                    frames = data.get("frames") or []
+                    metrics = set((frames[0].get("metrics") or {}).keys()) if frames else set()
+                    metrics |= set((data.get("pooled_metrics") or {}).keys())
+                    native = "psnr_y" in metrics and "float_ssim" in metrics
+                except Exception:
+                    native = False
+                return True, native
+            finally:
+                _safe_remove(tmp_log)
+
+        usable = False
+        native = False
+        try:
+            usable, native = _run(True)
+            if not usable:
+                # Feature probe failed — retry without features so a build
+                # that lacks GPU psnr/float_ssim still keeps CUDA VMAF.
+                usable, _ = _run(False)
+                native = False
+        except Exception:
+            usable, native = False, False
+        result = {"usable": usable, "native_metrics": bool(native)}
+        with _VMAF_CACHE_LOCK:
+            _VMAF_CUDA_PROBE_CACHE[ffmpeg_path] = result
+        return result
+
+
+def _cuda_vmaf_device_usable(ffmpeg_path: str) -> bool:
+    """Return True if libvmaf_cuda + hwupload_cuda can actually run here."""
+    return bool(_cuda_vmaf_probe(ffmpeg_path).get("usable"))
+
+
+def _cuda_vmaf_native_metrics(ffmpeg_path: str) -> bool:
+    """Return True if libvmaf_cuda can compute psnr/float_ssim natively."""
+    return bool(_cuda_vmaf_probe(ffmpeg_path).get("native_metrics"))
 
 
 def _use_vmaf_cuda(cfg: "EvalConfig") -> bool:
@@ -661,6 +817,20 @@ def _use_vmaf_cuda(cfg: "EvalConfig") -> bool:
                 log.warning(
                     "--vmaf-accel cuda requested but '%s' has no libvmaf_cuda "
                     "filter; falling back to CPU libvmaf.", cfg.ffmpeg_path,
+                )
+        return False
+    if not _cuda_vmaf_device_usable(cfg.ffmpeg_path):
+        if _log_vmaf_once(("device_unusable", cfg.ffmpeg_path, accel)):
+            if accel == "cuda":
+                log.warning(
+                    "--vmaf-accel cuda requested but CUDA device / hwupload_cuda "
+                    "is not usable via '%s'; falling back to CPU libvmaf.",
+                    cfg.ffmpeg_path,
+                )
+            else:
+                log.info(
+                    "VMAF accel: CPU (libvmaf_cuda present but CUDA device is "
+                    "not usable on this machine)."
                 )
         return False
     if _log_vmaf_once(("cuda", cfg.ffmpeg_path)):
@@ -767,7 +937,7 @@ def encode_multilane(
     cmd = [cfg.ffmpeg_path, "-y"]
     if filt_threads:
         cmd += ["-filter_complex_threads", str(filt_threads)]
-    cmd += _hwaccel_flags(hw)
+    cmd += _hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""))
     if dec_threads and hw == "none":
         cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", source]
@@ -846,8 +1016,9 @@ def encode_multilane_with_vmaf(
     producing VMAF (and optionally PSNR/SSIM) scores per lane without a
     separate measurement pass.
 
-    Requires FFmpeg 7.0+ for loopback decoders.  Falls back to
-    encode_multilane() + sequential run_ffmpeg_metrics() on older versions.
+    Requires FFmpeg 7.1+ (loopback decoders + filtergraph chaining).  Falls
+    back to encode_multilane() + sequential run_ffmpeg_metrics() on older
+    versions.
 
     Pipeline topology (2-lane example, SDR):
     ┌─ Input ──────────────────────────────────────────────────────────────┐
@@ -880,18 +1051,15 @@ def encode_multilane_with_vmaf(
     if not lanes:
         return {}
 
-    # ── Capability check — loopback decoders require FFmpeg 7.0+ ──────────────
-    major, minor = _ffmpeg_version_tuple(cfg.ffmpeg_path)
-    if major < 7:
-        reason = f"FFmpeg {major}.{minor} is older than 7.0 (no loopback decoders)"
-        log.warning(
-            "In-loop VMAF unavailable (%s). "
-            "Falling back to encode_multilane() + sequential VMAF.", reason,
-        )
+    def _sequential_fallback() -> dict:
+        """Encode multi-lane, then measure each lane with a separate pass."""
         encode_multilane(cfg, lanes, source_override=source_override)
         results = {}
         for lane in lanes:
-            ok = os.path.exists(lane.output_path)
+            ok = (
+                os.path.exists(lane.output_path)
+                and os.path.getsize(lane.output_path) > 0
+            )
             vmaf_data = {}
             if ok and lane.vmaf_log_path and (
                 cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
@@ -912,6 +1080,22 @@ def encode_multilane_with_vmaf(
             }
         return results
 
+    # ── Capability check — loopback decoders + filtergraph chaining (7.1+) ────
+    major, minor = _ffmpeg_version_tuple(cfg.ffmpeg_path)
+    if not cfg.enable_vmaf or (major, minor) < (7, 1):
+        if not cfg.enable_vmaf:
+            log.info("VMAF disabled — encoding lanes without in-loop VMAF metrics.")
+        else:
+            reason = (
+                f"FFmpeg {major}.{minor} is older than 7.1 "
+                "(no loopback decoders / filtergraph chaining)"
+            )
+            log.warning(
+                "In-loop VMAF unavailable (%s). "
+                "Falling back to encode_multilane() + sequential VMAF.", reason,
+            )
+        return _sequential_fallback()
+
     source  = source_override or cfg.reference
     hw      = cfg.hw_accel
     encoder = _resolve_encoder(cfg.codec, hw)
@@ -920,20 +1104,25 @@ def encode_multilane_with_vmaf(
     hdr     = cfg.hdr_vmaf_normalise
     normalise = _build_normalise_chain()
 
-    # Use libvmaf_cuda only when input frames are software (default software
-    # decode, nvenc/qsv via hwaccel auto-download).
-    use_cuda = _use_vmaf_cuda(cfg) and hw in ("none", "videotoolbox", "nvenc", "qsv", "amf")
+    # Input frames reach the filtergraph as software frames (software decode or
+    # hwaccel decode downloaded to system memory), so libvmaf_cuda needs
+    # explicit hwupload_cuda.
+    use_cuda = _use_vmaf_cuda(cfg)
     vmaf_name = "libvmaf_cuda" if use_cuda else "libvmaf"
-    upload = ",hwupload_cuda" if use_cuda else ""
-    # libvmaf_cuda does not reliably support psnr / float_ssim feature
-    # extractors: keep VMAF on GPU and compute PSNR/SSIM on CPU copies.
-    separate_metrics = use_cuda and (cfg.enable_psnr or cfg.enable_ssim)
+    # Older libvmaf_cuda builds lack psnr / float_ssim feature extractors:
+    # keep VMAF on GPU and compute PSNR/SSIM on CPU copies in that case.
+    separate_metrics = (
+        use_cuda
+        and (cfg.enable_psnr or cfg.enable_ssim)
+        and not _cuda_vmaf_native_metrics(cfg.ffmpeg_path)
+    )
 
     # ── Build libvmaf filter string (shared options, lane-specific log path) ──
     def _vmaf_filter(log_path: str, include_features: bool = True) -> str:
         opts = f"log_fmt=json:log_path={_filter_path(log_path)}"
-        if cfg.vmaf_model:
-            opts += f":model=path={_filter_path(cfg.vmaf_model)}"
+        model_path = _vmaf_model_for(cfg)
+        if model_path:
+            opts += f":model=path={_filter_path(model_path)}"
         features = []
         if include_features:
             if cfg.enable_psnr:
@@ -991,13 +1180,15 @@ def encode_multilane_with_vmaf(
 
         if hdr:
             vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
-            vmaf_parts.append(f"{dec_in}{normalise}{upload}[dist_n{i}]")
-            vmaf_parts.append(f"{ref_in}{normalise}{upload}[ref_n{i}]")
+            vmaf_parts.append(f"{dec_in}{normalise}[dist_n{i}]")
+            vmaf_parts.append(f"{ref_in}{normalise}[ref_n{i}]")
             vmaf_parts.append(f"[dist_n{i}][ref_n{i}]{vmaf_opt}{vmaf_out}")
         elif separate_metrics:
-            prep = "format=yuv420p," if bit_depth > 8 else ""
-            vmaf_parts.append(f"{dec_in}{prep}split=2[dec_v{i}][dist_m{i}]")
-            vmaf_parts.append(f"{ref_in}{prep}split=2[ref_v{i}][ref_m{i}]")
+            # CUDA VMAF requires 8-bit yuv420p; always normalise the frames
+            # (source bit_depth / forced pix_fmt do not guarantee the format
+            # actually arriving at the filter).
+            vmaf_parts.append(f"{dec_in}format=yuv420p,split=2[dec_v{i}][dist_m{i}]")
+            vmaf_parts.append(f"{ref_in}format=yuv420p,split=2[ref_v{i}][ref_m{i}]")
             vmaf_parts.append(f"[dec_v{i}]hwupload_cuda[dist_c{i}]")
             vmaf_parts.append(f"[ref_v{i}]hwupload_cuda[ref_c{i}]")
             vmaf_opt = _vmaf_filter(lane.vmaf_log_path, include_features=False)
@@ -1012,16 +1203,16 @@ def encode_multilane_with_vmaf(
             )
             vmaf_parts.extend(metric_parts)
             metric_maps.extend(metric_maps_i)
-        elif bit_depth > 8:
-            vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
-            vmaf_parts.append(f"{dec_in}format=yuv420p{upload}[dist_8{i}]")
-            vmaf_parts.append(f"{ref_in}format=yuv420p{upload}[ref_8{i}]")
-            vmaf_parts.append(f"[dist_8{i}][ref_8{i}]{vmaf_opt}{vmaf_out}")
         elif use_cuda:
             vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
-            vmaf_parts.append(f"{dec_in}hwupload_cuda[dist_c{i}]")
-            vmaf_parts.append(f"{ref_in}hwupload_cuda[ref_c{i}]")
+            vmaf_parts.append(f"{dec_in}format=yuv420p,hwupload_cuda[dist_c{i}]")
+            vmaf_parts.append(f"{ref_in}format=yuv420p,hwupload_cuda[ref_c{i}]")
             vmaf_parts.append(f"[dist_c{i}][ref_c{i}]{vmaf_opt}{vmaf_out}")
+        elif bit_depth > 8:
+            vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
+            vmaf_parts.append(f"{dec_in}format=yuv420p[dist_8{i}]")
+            vmaf_parts.append(f"{ref_in}format=yuv420p[ref_8{i}]")
+            vmaf_parts.append(f"[dist_8{i}][ref_8{i}]{vmaf_opt}{vmaf_out}")
         else:
             vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
             vmaf_parts.append(f"{dec_in}{ref_in}{vmaf_opt}{vmaf_out}")
@@ -1036,7 +1227,12 @@ def encode_multilane_with_vmaf(
         cmd += ["-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu"]
     if filt_threads:
         cmd += ["-filter_complex_threads", str(filt_threads)]
-    cmd += _hwaccel_flags(hw)
+    hw_flags = _hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""))
+    cmd += hw_flags
+    if use_cuda and hw == "nvenc" and hw_flags:
+        # Decode on the same CUDA device context as the filtergraph instead of
+        # letting -hwaccel create a second context/device instance.
+        cmd += ["-hwaccel_device", "cu"]
     if dec_threads and hw == "none":
         cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", source]
@@ -1098,34 +1294,22 @@ def encode_multilane_with_vmaf(
             result.returncode,
         )
         log.debug("FFmpeg stderr:\n%s", result.stderr[-3000:])
-        if use_cuda:
-            _mark_vmaf_cuda_failed(cfg.ffmpeg_path, f"returncode={result.returncode}")
+        if cfg.vmaf_model and _is_vmaf_model_error(result.stderr):
+            # Model load failure is not a CUDA runtime failure; skip the bad
+            # model for the rest of the run and keep CUDA enabled.
+            _mark_vmaf_model_failed(
+                cfg.ffmpeg_path, cfg.vmaf_model, f"returncode={result.returncode}",
+            )
+        elif use_cuda:
+            _mark_vmaf_cuda_failed(
+                cfg.ffmpeg_path, f"returncode={result.returncode}",
+                stderr=result.stderr,
+            )
         for psnr_stats, ssim_stats in stats_by_path.values():
             _safe_remove(psnr_stats)
             _safe_remove(ssim_stats)
         # Graceful fallback to two-pass approach
-        encode_multilane(cfg, lanes, source_override=source_override)
-        for lane in lanes:
-            ok = os.path.exists(lane.output_path)
-            vmaf_data = {}
-            if ok and lane.vmaf_log_path and (
-                cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
-            ):
-                vmaf_data = run_ffmpeg_metrics(
-                    cfg, lane.output_path, lane.vmaf_log_path,
-                    reference_override=source_override or cfg.reference,
-                    ref_scale=(lane.width, lane.height) if lane.width and lane.height else None,
-                )
-            br = probe_bitrate(cfg, lane.output_path) if ok else 0.0
-            outcomes[lane.output_path] = {
-                "encode_ok":    ok,
-                "vmaf":         vmaf_data.get("vmaf"),
-                "psnr":         vmaf_data.get("psnr"),
-                "ssim":         vmaf_data.get("ssim"),
-                "psnr_frames":  vmaf_data.get("psnr_frames", []),
-                "bitrate_kbps": br,
-            }
-        return outcomes
+        return _sequential_fallback()
 
     for lane in lanes:
         encode_ok = (
@@ -1511,12 +1695,7 @@ def run_ffmpeg_metrics(
     _safe_remove(ssim_stats)
 
     # Two-step PQ → linear → BT.709 normalisation (used only for HDR sources).
-    normalise = (
-        "zscale=t=linear:npl=203,"
-        "format=gbrpf32le,"
-        "zscale=tin=linear:t=bt709:p=bt709:m=bt709:r=tv,"
-        "format=yuv420p"
-    )
+    normalise = _build_normalise_chain()
 
     scale_ref = ""
     if ref_scale and ref_scale[0] and ref_scale[1]:
@@ -1558,8 +1737,9 @@ def run_ffmpeg_metrics(
         include_features: bool = True,
     ) -> str:
         opts = "log_fmt=json:log_path={log}".format(log=_filter_path(json_out))
-        if include_model and cfg.vmaf_model:
-            opts += f":model=path={_filter_path(cfg.vmaf_model)}"
+        model_path = _vmaf_model_for(cfg) if include_model else ""
+        if model_path:
+            opts += f":model=path={_filter_path(model_path)}"
         metric_features = []
         if include_features:
             if cfg.enable_psnr:
@@ -1571,7 +1751,6 @@ def run_ffmpeg_metrics(
         return f"{filter_name}={opts}"
 
     def _build_fc(vmaf_filter: str, cuda: bool, separate_metrics: bool = False) -> tuple:
-        upload = ",hwupload_cuda" if cuda else ""
         parts = []
         maps = []
         ref_steps = [s for s in (ref_pre_filter, scale_ref) if s]
@@ -1587,15 +1766,14 @@ def run_ffmpeg_metrics(
             dist_label = "[0:v]"
 
         if cfg.hdr_vmaf_normalise:
-            parts.append(f"{dist_label}{normalise}{upload}[dist_n]")
-            parts.append(f"{ref_label}{normalise}{upload}[ref_n]")
+            parts.append(f"{dist_label}{normalise}[dist_n]")
+            parts.append(f"{ref_label}{normalise}[ref_n]")
             parts.append(f"[dist_n][ref_n]{vmaf_filter}")
         else:
             bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
-            to8 = "format=yuv420p" if bit_depth > 8 else ""
             if separate_metrics:
                 # CUDA VMAF + independent CPU PSNR/SSIM branches.
-                prep = f"{to8}," if to8 else ""
+                prep = "format=yuv420p,"
                 parts.append(f"{dist_label}{prep}split=2[dist_v][dist_m]")
                 parts.append(f"{ref_label}{prep}split=2[ref_v][ref_m]")
                 parts.append("[dist_v]hwupload_cuda[dist_c]")
@@ -1611,30 +1789,38 @@ def run_ffmpeg_metrics(
                 )
                 parts.extend(metric_parts)
                 maps.extend(metric_maps)
-            elif bit_depth > 8:
-                parts.append(f"{dist_label}{to8}{upload}[dist_8]")
-                parts.append(f"{ref_label}{to8}{upload}[ref_8]")
-                parts.append(f"[dist_8][ref_8]{vmaf_filter}")
             elif cuda:
-                parts.append(f"{dist_label}hwupload_cuda[dist_c]")
-                parts.append(f"{ref_label}hwupload_cuda[ref_c]")
+                # CUDA VMAF requires 8-bit yuv420p; always normalise the frames
+                # instead of relying on the source bit_depth heuristic.
+                parts.append(f"{dist_label}format=yuv420p,hwupload_cuda[dist_c]")
+                parts.append(f"{ref_label}format=yuv420p,hwupload_cuda[ref_c]")
                 parts.append(f"[dist_c][ref_c]{vmaf_filter}")
+            elif bit_depth > 8:
+                parts.append(f"{dist_label}format=yuv420p[dist_8]")
+                parts.append(f"{ref_label}format=yuv420p[ref_8]")
+                parts.append(f"[dist_8][ref_8]{vmaf_filter}")
             else:
                 parts.append(f"{dist_label}{ref_label}{vmaf_filter}")
         return ";".join(parts), maps
 
-    use_cuda = _use_vmaf_cuda(cfg)
+    use_cuda = bool(cfg.enable_vmaf) and _use_vmaf_cuda(cfg)
     filter_name = "libvmaf_cuda" if use_cuda else "libvmaf"
-    separate_metrics = use_cuda and (cfg.enable_psnr or cfg.enable_ssim)
-    filter_complex, maps = _build_fc(
-        _vmaf_filter(filter_name, True, include_features=not separate_metrics),
-        use_cuda,
-        separate_metrics=separate_metrics,
+    separate_metrics = (
+        use_cuda
+        and (cfg.enable_psnr or cfg.enable_ssim)
+        and not _cuda_vmaf_native_metrics(cfg.ffmpeg_path)
     )
-    if cfg.hdr_vmaf_normalise:
-        log.info("Running FFmpeg VMAF metrics (HDR PQ→linear→BT.709 normalisation) …")
-    else:
-        log.info("Running FFmpeg VMAF metrics%s …", " [CUDA]" if use_cuda else "")
+    filter_complex, maps = "", []
+    if cfg.enable_vmaf:
+        filter_complex, maps = _build_fc(
+            _vmaf_filter(filter_name, True, include_features=not separate_metrics),
+            use_cuda,
+            separate_metrics=separate_metrics,
+        )
+        if cfg.hdr_vmaf_normalise:
+            log.info("Running FFmpeg VMAF metrics (HDR PQ→linear→BT.709 normalisation) …")
+        else:
+            log.info("Running FFmpeg VMAF metrics%s …", " [CUDA]" if use_cuda else "")
 
     thread_total = _thread_total(cfg)
     if thread_total:
@@ -1716,13 +1902,18 @@ def run_ffmpeg_metrics(
     result = _run_vmaf_cmd(filter_complex, maps, cuda=use_cuda)
 
     # CUDA path failed (driver/filter issue) → retry with CPU libvmaf.
-    if result.returncode != 0 and use_cuda:
+    # A model load error is handled by the model-fallback block below instead;
+    # it must not disable libvmaf_cuda for the rest of the run.
+    model_error = bool(cfg.vmaf_model) and _is_vmaf_model_error(result.stderr)
+    if result.returncode != 0 and use_cuda and not model_error:
         log.warning(
             "libvmaf_cuda run failed (returncode=%d); retrying with CPU libvmaf.",
             result.returncode,
         )
         log.debug("FFmpeg stderr:\n%s", result.stderr[-2000:])
-        _mark_vmaf_cuda_failed(cfg.ffmpeg_path, f"returncode={result.returncode}")
+        _mark_vmaf_cuda_failed(
+            cfg.ffmpeg_path, f"returncode={result.returncode}", stderr=result.stderr,
+        )
         use_cuda = False
         separate_metrics = False
         filter_name = "libvmaf"
@@ -1736,33 +1927,40 @@ def run_ffmpeg_metrics(
         result = _run_vmaf_cmd(filter_complex, maps)
 
     # If the run failed AND we used an explicit model path, retry without it.
-    # This catches libvmaf version-mismatch errors (e.g. FFmpeg linked against
-    # libvmaf 2.x but the model file is from a libvmaf 3.x installation — the
-    # feature-extractor registry differs between major versions).
-    if result.returncode != 0 and cfg.vmaf_model:
-        if "could not initialize feature extractor" in result.stderr or \
-           "problem during vmaf_use_features_from_model" in result.stderr:
-            log.warning(
-                "VMAF model '%s' failed to load (libvmaf version mismatch?). "
-                "Retrying without explicit model — FFmpeg will use its built-in default.",
-                cfg.vmaf_model,
+    # This catches model load errors (missing file, libvmaf version mismatch —
+    # the feature-extractor registry differs between major versions, or a
+    # model the CUDA backend cannot run).  The bad model is remembered so
+    # later calls skip it up front.
+    if result.returncode != 0 and cfg.vmaf_model and _is_vmaf_model_error(result.stderr):
+        log.warning(
+            "VMAF model '%s' failed to load%s. "
+            "Retrying without explicit model — FFmpeg will use its built-in default.",
+            cfg.vmaf_model, " with libvmaf_cuda" if use_cuda else "",
+        )
+        log.warning(
+            "To suppress this: either leave --vmaf-model empty (auto-selects built-in), "
+            "or verify FFmpeg and libvmaf are the same major version "
+            "('ffmpeg -version | grep libvmaf' vs 'brew list libvmaf')."
+        )
+        _mark_vmaf_model_failed(
+            cfg.ffmpeg_path, cfg.vmaf_model, f"returncode={result.returncode}",
+        )
+        # Rebuild filter without model_path in libvmaf opts
+        _safe_remove(psnr_stats)
+        _safe_remove(ssim_stats)
+        lv_fallback = _vmaf_filter(
+            filter_name, include_model=False,
+            include_features=not separate_metrics,
+        )
+        fc_fallback, maps = _build_fc(
+            lv_fallback, use_cuda, separate_metrics=separate_metrics,
+        )
+        result = _run_vmaf_cmd(fc_fallback, maps, cuda=use_cuda)
+        if result.returncode != 0 and use_cuda and not _is_vmaf_model_error(result.stderr):
+            _mark_vmaf_cuda_failed(
+                cfg.ffmpeg_path, f"returncode={result.returncode}",
+                stderr=result.stderr,
             )
-            log.warning(
-                "To suppress this: either leave --vmaf-model empty (auto-selects built-in), "
-                "or verify FFmpeg and libvmaf are the same major version "
-                "('ffmpeg -version | grep libvmaf' vs 'brew list libvmaf')."
-            )
-            # Rebuild filter without model_path in libvmaf opts
-            _safe_remove(psnr_stats)
-            _safe_remove(ssim_stats)
-            lv_fallback = _vmaf_filter(
-                filter_name, include_model=False,
-                include_features=not separate_metrics,
-            )
-            fc_fallback, maps = _build_fc(
-                lv_fallback, use_cuda, separate_metrics=separate_metrics,
-            )
-            result = _run_vmaf_cmd(fc_fallback, maps, cuda=use_cuda)
 
     if result.returncode != 0:
         _safe_remove(psnr_stats)
@@ -2711,7 +2909,7 @@ def encode_chunk_final(
         cmd = [cfg.ffmpeg_path, "-y"]
         if filt_threads:
             cmd += ["-filter_threads", str(filt_threads)]
-        cmd += _hwaccel_flags(hw)
+        cmd += _hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""))
         if dec_threads and hw == "none":
             cmd += ["-threads", str(dec_threads)]
         cmd += ["-ss", str(seek_time),
@@ -4322,11 +4520,30 @@ def _preset_flags(sw_codec: str, hw: str, preset: str) -> list:
     return [f"-{flag_name}", pmap.get(preset, pmap.get("medium", preset))]
 
 
-def _hwaccel_flags(hw: str) -> list:
+# Source codecs that have a CUDA / cuvid hardware decoder.  Anything else
+# (ProRes, DNxHD, FFV1, ...) is decoded in software: nvenc accepts software
+# frames, whereas `-hwaccel cuda` on such a source aborts the whole FFmpeg
+# process ("Conversion failed!").
+_HWACCEL_CUDA_SOURCE_CODECS = {
+    "h264", "hevc", "av1", "vp9", "vp8", "vc1",
+    "mpeg1video", "mpeg2video", "mpeg4", "mjpeg",
+}
+
+
+def _hwaccel_flags(hw: str, source_codec: str = "") -> list:
     """Build input-side hardware acceleration flags."""
+    codec = (source_codec or "").lower()
     if hw == "videotoolbox":
         return ["-hwaccel", "videotoolbox"]
     if hw == "nvenc":
+        if codec not in _HWACCEL_CUDA_SOURCE_CODECS:
+            if _log_vmaf_once(("hwaccel_skip", hw, codec)):
+                log.info(
+                    "NVENC hardware decode skipped for source codec '%s' "
+                    "(no CUDA decoder); using software decode + nvenc encode.",
+                    codec or "unknown",
+                )
+            return []
         # Decode on GPU but let FFmpeg download frames back to system memory:
         # -hwaccel_output_format cuda keeps frames on the GPU, which breaks
         # software filter_complex graphs (split/scale/format/zscale) and the
@@ -4605,6 +4822,8 @@ def write_run_manifest(
     }
 
     # ── Encode configuration ──────────────────────────────────────────────────
+    with _VMAF_CACHE_LOCK:
+        cuda_runtime_failed = cfg.ffmpeg_path in _CUDA_VMAF_RUNTIME_FAILED
     encode_cfg = {
         "codec":             cfg.codec,
         "preset":            cfg.preset,
@@ -4615,6 +4834,7 @@ def write_run_manifest(
         "vmaf_model":        cfg.vmaf_model or "FFmpeg built-in default",
         "vmaf_accel":        "cuda" if _use_vmaf_cuda(cfg) else "cpu",
         "vmaf_cuda_jobs":    cfg.vmaf_cuda_jobs,
+        "vmaf_cuda_runtime_failed": cuda_runtime_failed,
         "keyframe_interval": cfg.keyframe_interval,
         "force_pix_fmt":     cfg.force_pix_fmt or "auto",
         "preserve_hdr":      cfg.preserve_hdr,
