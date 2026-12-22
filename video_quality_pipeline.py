@@ -1044,6 +1044,7 @@ def run_ffmpeg_metrics(
     json_out: str,
     reference_override: str = "",
     ref_scale: Optional[tuple] = None,
+    ref_frame_range: Optional[tuple] = None,
 ) -> dict:
     """
     Run VMAF (+ optionally PSNR/SSIM) via ffmpeg's libvmaf filter.
@@ -1055,6 +1056,18 @@ def run_ffmpeg_metrics(
     ref_scale          : optional (width, height) tuple. Scales the reference
                          branch to match a downscaled distorted rendition so
                          libvmaf receives identically sized inputs.
+    ref_frame_range    : optional (start_frame, end_frame) half-open frame
+                         range. When set, the reference is decoded directly
+                         from reference_override (the original source) and
+                         aligned frame-exactly to distorted frame 0..N-1:
+                           - accurate input seek lands on start_frame cheaply
+                           - trim=end_frame=N bounds the reference to N frames
+                           - both branches get timestamps synthesized from
+                             their frame index so container PTS rounding
+                             (e.g. mkv 1 ms timebase) cannot drift framesync
+                         Required for comparing frame-exact chunk final encodes
+                         against the original source, whose stream-copy sweep
+                         reference starts at an earlier keyframe.
 
     HDR normalisation (cfg.hdr_vmaf_normalise=True):
       Standard VMAF was trained on 8-bit SDR BT.709 content. Feeding it raw
@@ -1104,30 +1117,64 @@ def run_ffmpeg_metrics(
     if ref_scale and ref_scale[0] and ref_scale[1]:
         scale_ref = f"scale={ref_scale[0]}:{ref_scale[1]}"
 
-    def _build_fc(vmaf_filter: str) -> str:
-        if scale_ref:
-            ref_prefix = f"[1:v]{scale_ref}[ref_scaled];"
-            ref_label = "[ref_scaled]"
+    # ── Optional frame-exact reference alignment ─────────────────────────────
+    # When ref_frame_range is supplied, decode the reference directly from the
+    # original source starting at start_frame, with frame-index-synthesized
+    # timestamps on both branches so framesync pairs frame i of the distorted
+    # output with frame start_frame+i of the source.
+    ref_input_args = ["-i", ref_path]
+    ref_pre_filter = ""
+    dist_pre_filter = ""
+    if ref_frame_range is not None:
+        start_frame, end_frame = ref_frame_range
+        frame_count = end_frame - start_frame
+        if frame_count <= 0:
+            log.error("Invalid ref_frame_range=%r (empty range)", ref_frame_range)
+            return {}
+        meta = cfg.color_meta or {}
+        fps_num = int(meta.get("fps_num") or 0)
+        fps_den = int(meta.get("fps_den") or 1)
+        if fps_num > 0:
+            if start_frame > 0:
+                # Accurate input seek: target the midpoint between the previous
+                # frame and start_frame so the first decoded frame is start_frame.
+                seek_time = (start_frame - 0.5) * fps_den / fps_num
+                ref_input_args = ["-ss", f"{seek_time:.6f}", "-i", ref_path]
+            ts_norm = f"settb=expr=1/{fps_num},setpts=N*{fps_den}"
+            ref_pre_filter = f"trim=end_frame={frame_count},{ts_norm}"
+            dist_pre_filter = f"trim=end_frame={frame_count},{ts_norm}"
         else:
-            ref_prefix = ""
+            ref_pre_filter = f"trim=start_frame={start_frame}:end_frame={end_frame}"
+            dist_pre_filter = f"trim=end_frame={frame_count}"
+
+    def _build_fc(vmaf_filter: str) -> str:
+        parts = []
+        ref_steps = [s for s in (ref_pre_filter, scale_ref) if s]
+        if ref_steps:
+            parts.append(f"[1:v]{','.join(ref_steps)}[ref_in]")
+            ref_label = "[ref_in]"
+        else:
             ref_label = "[1:v]"
+        if dist_pre_filter:
+            parts.append(f"[0:v]{dist_pre_filter}[dist_in]")
+            dist_label = "[dist_in]"
+        else:
+            dist_label = "[0:v]"
+
         if cfg.hdr_vmaf_normalise:
-            return (
-                ref_prefix
-                + f"[0:v]{normalise}[dist_n];"
-                + f"{ref_label}{normalise}[ref_n];"
-                + f"[dist_n][ref_n]{vmaf_filter}"
-            )
-        bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
-        if bit_depth > 8:
-            to8 = "format=yuv420p"
-            return (
-                ref_prefix
-                + f"[0:v]{to8}[dist_8];"
-                + f"{ref_label}{to8}[ref_8];"
-                + f"[dist_8][ref_8]{vmaf_filter}"
-            )
-        return ref_prefix + f"[0:v]{ref_label}{vmaf_filter}"
+            parts.append(f"{dist_label}{normalise}[dist_n]")
+            parts.append(f"{ref_label}{normalise}[ref_n]")
+            parts.append(f"[dist_n][ref_n]{vmaf_filter}")
+        else:
+            bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
+            if bit_depth > 8:
+                to8 = "format=yuv420p"
+                parts.append(f"{dist_label}{to8}[dist_8]")
+                parts.append(f"{ref_label}{to8}[ref_8]")
+                parts.append(f"[dist_8][ref_8]{vmaf_filter}")
+            else:
+                parts.append(f"{dist_label}{ref_label}{vmaf_filter}")
+        return ";".join(parts)
 
     filter_complex = _build_fc(libvmaf_filter)
     if cfg.hdr_vmaf_normalise:
@@ -1139,7 +1186,7 @@ def run_ffmpeg_metrics(
         return subprocess.run(
             [cfg.ffmpeg_path, "-y",
              "-i", distorted_path,
-             "-i", ref_path,
+             *ref_input_args,
              "-filter_complex", fc,
              "-f", "null", "-"],
             capture_output=True, text=True,
@@ -2397,13 +2444,19 @@ def _process_chunk(
             features=features,
         )
 
-    # Quality measurement: compare final encode against the (approx) sweep reference.
-    # The final encode is frame-exact; the ref is approximate at the boundaries.
-    # Scores are per-chunk relative measures used for reporting, not reselection.
+    # Quality measurement: compare the frame-exact final encode against the
+    # matching frame range decoded from the original source.  chunk_cfg.reference
+    # is the keyframe-snapped stream-copy sweep ref (starts earlier than the
+    # logical chunk boundary), so it cannot be used as the final-quality
+    # reference — ref_frame_range aligns the original source frame-exactly.
     vmaf_json = os.path.join(do_cfg.chunk_dir, f"chunk_{chunk.index:04d}_final_vmaf.json")
     final_metrics: dict = {}
     if cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim:
-        final_metrics = run_ffmpeg_metrics(chunk_cfg, final_path, vmaf_json)
+        final_metrics = run_ffmpeg_metrics(
+            chunk_cfg, final_path, vmaf_json,
+            reference_override=cfg.reference,
+            ref_frame_range=(chunk.start_frame, chunk.end_frame),
+        )
 
     # Clean up temporary sweep reference (final encode no longer needs it)
     _safe_remove(sweep_ref)
