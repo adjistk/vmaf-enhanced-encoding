@@ -109,6 +109,7 @@ class EvalConfig:
     ffmpeg_path: str = "ffmpeg"
     ffprobe_path: str = "ffprobe"
     vmaf_model: str = ""           # "" = default model; or full path to .json model
+    vmaf_accel: str = "auto"       # "auto", "cuda", "cpu" — VMAF feature extraction backend
     threads: int = 0               # 0 = auto
     keep_encoded: bool = False     # keep encoded files after eval
     hw_accel: str = "none"         # "none", "videotoolbox", "nvenc", "qsv", "amf"
@@ -356,14 +357,12 @@ def _ffmpeg_version_tuple(ffmpeg_path: str) -> tuple:
         )
         for line in r.stdout.splitlines():
             if line.startswith("ffmpeg version"):
-                # "ffmpeg version 8.0.1 ..."  or  "ffmpeg version N-12345-g..."
+                # "ffmpeg version 8.0.1 ...", "ffmpeg version n8.1.2 ..." or "N-12345-g..."
                 parts = line.split()
                 if len(parts) >= 3:
-                    ver = parts[2].split(".")
-                    try:
-                        return (int(ver[0]), int(ver[1]) if len(ver) > 1 else 0)
-                    except ValueError:
-                        pass
+                    m = re.match(r"[nN]?(\d+)(?:\.(\d+))?", parts[2])
+                    if m:
+                        return (int(m.group(1)), int(m.group(2) or 0))
     except Exception:
         pass
     return (0, 0)
@@ -377,6 +376,82 @@ def _build_normalise_chain() -> str:
         "zscale=tin=linear:t=bt709:p=bt709:m=bt709:r=tv,"
         "format=yuv420p"
     )
+
+
+def _filter_path(path: str) -> str:
+    """Quote/escape a filesystem path for use as an FFmpeg filter option value."""
+    escaped = path.replace("\\", "/").replace(":", r"\:")
+    return f"'{escaped}'"
+
+
+def resolve_ffmpeg_path(cli_ffmpeg: str = "") -> str:
+    """Resolve FFmpeg binary: explicit CLI value → AVENC_FFMPEG env → 'ffmpeg'."""
+    if cli_ffmpeg:
+        return cli_ffmpeg
+    return os.environ.get("AVENC_FFMPEG", "").strip() or "ffmpeg"
+
+
+def resolve_ffprobe_path(cli_ffprobe: str = "", ffmpeg_path: str = "") -> str:
+    """Resolve FFprobe binary: CLI → AVENC_FFPROBE env → sibling of ffmpeg → 'ffprobe'."""
+    if cli_ffprobe:
+        return cli_ffprobe
+    env = os.environ.get("AVENC_FFPROBE", "").strip()
+    if env:
+        return env
+    if ffmpeg_path and os.path.dirname(ffmpeg_path):
+        stem, ext = os.path.splitext(os.path.basename(ffmpeg_path))
+        if stem.lower() == "ffmpeg":
+            for name in (f"ffprobe{ext}", "ffprobe"):
+                candidate = os.path.join(os.path.dirname(ffmpeg_path), name)
+                if os.path.isfile(candidate):
+                    return candidate
+    return "ffprobe"
+
+
+_VMAF_CUDA_FILTER_CACHE: dict = {}
+_VMAF_ACCEL_LOGGED: set = set()
+
+
+def _ffmpeg_has_libvmaf_cuda(ffmpeg_path: str) -> bool:
+    """Return True if the FFmpeg binary exposes the libvmaf_cuda filter."""
+    if ffmpeg_path in _VMAF_CUDA_FILTER_CACHE:
+        return _VMAF_CUDA_FILTER_CACHE[ffmpeg_path]
+    has = False
+    try:
+        r = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-filters"],
+            capture_output=True, text=True, timeout=15,
+        )
+        for line in r.stdout.splitlines():
+            if re.search(r"\blibvmaf_cuda\b", line):
+                has = True
+                break
+    except Exception:
+        has = False
+    _VMAF_CUDA_FILTER_CACHE[ffmpeg_path] = has
+    return has
+
+
+def _use_vmaf_cuda(cfg: "EvalConfig") -> bool:
+    """Resolve cfg.vmaf_accel to a concrete backend decision."""
+    accel = (getattr(cfg, "vmaf_accel", "auto") or "auto").lower()
+    if accel == "cpu":
+        return False
+    if not _ffmpeg_has_libvmaf_cuda(cfg.ffmpeg_path):
+        key = ("unavailable", cfg.ffmpeg_path, accel)
+        if key not in _VMAF_ACCEL_LOGGED:
+            _VMAF_ACCEL_LOGGED.add(key)
+            if accel == "cuda":
+                log.warning(
+                    "--vmaf-accel cuda requested but '%s' has no libvmaf_cuda "
+                    "filter; falling back to CPU libvmaf.", cfg.ffmpeg_path,
+                )
+        return False
+    key = ("cuda", cfg.ffmpeg_path)
+    if key not in _VMAF_ACCEL_LOGGED:
+        _VMAF_ACCEL_LOGGED.add(key)
+        log.info("VMAF accel: CUDA (libvmaf_cuda) via %s", cfg.ffmpeg_path)
+    return True
 
 
 def encode_multilane(
@@ -577,11 +652,17 @@ def encode_multilane_with_vmaf(
     hdr     = cfg.hdr_vmaf_normalise
     normalise = _build_normalise_chain()
 
+    # Use libvmaf_cuda only when input frames are software (default software
+    # decode); nvenc/qsv hwaccel may keep frames on GPU and use different filters.
+    use_cuda = _use_vmaf_cuda(cfg) and hw in ("none", "videotoolbox", "amf")
+    vmaf_name = "libvmaf_cuda" if use_cuda else "libvmaf"
+    upload = ",hwupload_cuda" if use_cuda else ""
+
     # ── Build libvmaf filter string (shared options, lane-specific log path) ──
     def _vmaf_filter(log_path: str) -> str:
-        opts = f"log_fmt=json:log_path={log_path}"
+        opts = f"log_fmt=json:log_path={_filter_path(log_path)}"
         if cfg.vmaf_model:
-            opts += f":model=path={cfg.vmaf_model}"
+            opts += f":model=path={_filter_path(cfg.vmaf_model)}"
         features = []
         if cfg.enable_psnr:
             features.append("name=psnr")
@@ -589,7 +670,7 @@ def encode_multilane_with_vmaf(
             features.append("name=float_ssim")
         if features:
             opts += ":feature=" + "|".join(features)
-        return f"libvmaf={opts}"
+        return f"{vmaf_name}={opts}"
 
     bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
 
@@ -631,13 +712,17 @@ def encode_multilane_with_vmaf(
         vmaf_opt = _vmaf_filter(lane.vmaf_log_path)
 
         if hdr:
-            vmaf_parts.append(f"{dec_in}{normalise}[dist_n{i}]")
-            vmaf_parts.append(f"{ref_in}{normalise}[ref_n{i}]")
+            vmaf_parts.append(f"{dec_in}{normalise}{upload}[dist_n{i}]")
+            vmaf_parts.append(f"{ref_in}{normalise}{upload}[ref_n{i}]")
             vmaf_parts.append(f"[dist_n{i}][ref_n{i}]{vmaf_opt}{vmaf_out}")
         elif bit_depth > 8:
-            vmaf_parts.append(f"{dec_in}format=yuv420p[dist_8{i}]")
-            vmaf_parts.append(f"{ref_in}format=yuv420p[ref_8{i}]")
+            vmaf_parts.append(f"{dec_in}format=yuv420p{upload}[dist_8{i}]")
+            vmaf_parts.append(f"{ref_in}format=yuv420p{upload}[ref_8{i}]")
             vmaf_parts.append(f"[dist_8{i}][ref_8{i}]{vmaf_opt}{vmaf_out}")
+        elif use_cuda:
+            vmaf_parts.append(f"{dec_in}hwupload_cuda[dist_c{i}]")
+            vmaf_parts.append(f"{ref_in}hwupload_cuda[ref_c{i}]")
+            vmaf_parts.append(f"[dist_c{i}][ref_c{i}]{vmaf_opt}{vmaf_out}")
         else:
             vmaf_parts.append(f"{dec_in}{ref_in}{vmaf_opt}{vmaf_out}")
 
@@ -1092,19 +1177,6 @@ def run_ffmpeg_metrics(
     """
     ref_path = reference_override or cfg.reference
 
-    # Build libvmaf filter string
-    vmaf_opts = "log_fmt=json:log_path={log}".format(log=json_out)
-    if cfg.vmaf_model:
-        vmaf_opts += f":model=path={cfg.vmaf_model}"
-    metric_features = []
-    if cfg.enable_psnr:
-        metric_features.append("name=psnr")
-    if cfg.enable_ssim:
-        metric_features.append("name=float_ssim")
-    if metric_features:
-        vmaf_opts += ":feature=" + "|".join(metric_features)
-    libvmaf_filter = f"libvmaf={vmaf_opts}"
-
     # Two-step PQ → linear → BT.709 normalisation (used only for HDR sources).
     normalise = (
         "zscale=t=linear:npl=203,"
@@ -1147,7 +1219,21 @@ def run_ffmpeg_metrics(
             ref_pre_filter = f"trim=start_frame={start_frame}:end_frame={end_frame}"
             dist_pre_filter = f"trim=end_frame={frame_count}"
 
-    def _build_fc(vmaf_filter: str) -> str:
+    def _vmaf_filter(filter_name: str, include_model: bool) -> str:
+        opts = "log_fmt=json:log_path={log}".format(log=_filter_path(json_out))
+        if include_model and cfg.vmaf_model:
+            opts += f":model=path={_filter_path(cfg.vmaf_model)}"
+        metric_features = []
+        if cfg.enable_psnr:
+            metric_features.append("name=psnr")
+        if cfg.enable_ssim:
+            metric_features.append("name=float_ssim")
+        if metric_features:
+            opts += ":feature=" + "|".join(metric_features)
+        return f"{filter_name}={opts}"
+
+    def _build_fc(vmaf_filter: str, cuda: bool) -> str:
+        upload = ",hwupload_cuda" if cuda else ""
         parts = []
         ref_steps = [s for s in (ref_pre_filter, scale_ref) if s]
         if ref_steps:
@@ -1162,25 +1248,31 @@ def run_ffmpeg_metrics(
             dist_label = "[0:v]"
 
         if cfg.hdr_vmaf_normalise:
-            parts.append(f"{dist_label}{normalise}[dist_n]")
-            parts.append(f"{ref_label}{normalise}[ref_n]")
+            parts.append(f"{dist_label}{normalise}{upload}[dist_n]")
+            parts.append(f"{ref_label}{normalise}{upload}[ref_n]")
             parts.append(f"[dist_n][ref_n]{vmaf_filter}")
         else:
             bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
             if bit_depth > 8:
                 to8 = "format=yuv420p"
-                parts.append(f"{dist_label}{to8}[dist_8]")
-                parts.append(f"{ref_label}{to8}[ref_8]")
+                parts.append(f"{dist_label}{to8}{upload}[dist_8]")
+                parts.append(f"{ref_label}{to8}{upload}[ref_8]")
                 parts.append(f"[dist_8][ref_8]{vmaf_filter}")
+            elif cuda:
+                parts.append(f"{dist_label}hwupload_cuda[dist_c]")
+                parts.append(f"{ref_label}hwupload_cuda[ref_c]")
+                parts.append(f"[dist_c][ref_c]{vmaf_filter}")
             else:
                 parts.append(f"{dist_label}{ref_label}{vmaf_filter}")
         return ";".join(parts)
 
-    filter_complex = _build_fc(libvmaf_filter)
+    use_cuda = _use_vmaf_cuda(cfg)
+    filter_name = "libvmaf_cuda" if use_cuda else "libvmaf"
+    filter_complex = _build_fc(_vmaf_filter(filter_name, True), use_cuda)
     if cfg.hdr_vmaf_normalise:
         log.info("Running FFmpeg VMAF metrics (HDR PQ→linear→BT.709 normalisation) …")
     else:
-        log.info("Running FFmpeg VMAF metrics …")
+        log.info("Running FFmpeg VMAF metrics%s …", " [CUDA]" if use_cuda else "")
 
     def _run_vmaf_cmd(fc: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -1193,6 +1285,18 @@ def run_ffmpeg_metrics(
         )
 
     result = _run_vmaf_cmd(filter_complex)
+
+    # CUDA path failed (driver/filter issue) → retry with CPU libvmaf.
+    if result.returncode != 0 and use_cuda:
+        log.warning(
+            "libvmaf_cuda run failed (returncode=%d); retrying with CPU libvmaf.",
+            result.returncode,
+        )
+        log.debug("FFmpeg stderr:\n%s", result.stderr[-2000:])
+        use_cuda = False
+        filter_name = "libvmaf"
+        filter_complex = _build_fc(_vmaf_filter(filter_name, True), False)
+        result = _run_vmaf_cmd(filter_complex)
 
     # If the run failed AND we used an explicit model path, retry without it.
     # This catches libvmaf version-mismatch errors (e.g. FFmpeg linked against
@@ -1212,16 +1316,8 @@ def run_ffmpeg_metrics(
                 "('ffmpeg -version | grep libvmaf' vs 'brew list libvmaf')."
             )
             # Rebuild filter without model_path in libvmaf opts
-            vmaf_opts_fallback = "log_fmt=json:log_path={log}".format(log=json_out)
-            fallback_features = []
-            if cfg.enable_psnr:
-                fallback_features.append("name=psnr")
-            if cfg.enable_ssim:
-                fallback_features.append("name=float_ssim")
-            if fallback_features:
-                vmaf_opts_fallback += ":feature=" + "|".join(fallback_features)
-            lv_fallback = f"libvmaf={vmaf_opts_fallback}"
-            fc_fallback = _build_fc(lv_fallback)
+            lv_fallback = _vmaf_filter(filter_name, include_model=False)
+            fc_fallback = _build_fc(lv_fallback, use_cuda)
             result = _run_vmaf_cmd(fc_fallback)
 
     if result.returncode != 0:
@@ -3648,7 +3744,7 @@ def _validate_vmaf_model(ffmpeg_path: str, model_path: str) -> bool:
         "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=0.1",
         "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=0.1",
         "-filter_complex",
-        f"[0:v][1:v]libvmaf=log_fmt=json:log_path={tmp_log}:model=path={model_path}",
+        f"[0:v][1:v]libvmaf=log_fmt=json:log_path={_filter_path(tmp_log)}:model=path={_filter_path(model_path)}",
         "-f", "null", "-",
     ]
     try:
@@ -3836,6 +3932,7 @@ def write_run_manifest(
         "parallel_jobs":     cfg.parallel_jobs,
         "threads":           cfg.threads,
         "vmaf_model":        cfg.vmaf_model or "FFmpeg built-in default",
+        "vmaf_accel":        "cuda" if _use_vmaf_cuda(cfg) else "cpu",
         "keyframe_interval": cfg.keyframe_interval,
         "force_pix_fmt":     cfg.force_pix_fmt or "auto",
         "preserve_hdr":      cfg.preserve_hdr,
@@ -4198,8 +4295,13 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Disable HDR VMAF normalisation even for PQ/HLG sources. "
                                "Use when comparing results to pre-normalised SDR VMAF scores "
                                "or when your FFmpeg build lacks zscale support.")
-    p.add_argument("--ffmpeg", default="ffmpeg", help="Path to ffmpeg binary")
-    p.add_argument("--ffprobe", default="ffprobe", help="Path to ffprobe binary")
+    p.add_argument("--ffmpeg", default="",
+                   help="Path to ffmpeg binary (default: AVENC_FFMPEG env var, else 'ffmpeg')")
+    p.add_argument("--ffprobe", default="",
+                   help="Path to ffprobe binary (default: AVENC_FFPROBE env var, else sibling of ffmpeg, else 'ffprobe')")
+    p.add_argument("--vmaf-accel", default="auto", choices=["auto", "cuda", "cpu"],
+                   help="VMAF feature extraction backend: auto (CUDA if FFmpeg has "
+                        "libvmaf_cuda), cuda, or cpu")
     p.add_argument("--keep-encoded", action="store_true",
                    help="Keep encoded video files after evaluation")
     p.add_argument("--linear-scale", action="store_true",
@@ -4273,6 +4375,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main():
     args = build_parser().parse_args()
+    ffmpeg_path = resolve_ffmpeg_path(args.ffmpeg)
+    ffprobe_path = resolve_ffprobe_path(args.ffprobe, ffmpeg_path)
+    args.ffmpeg = ffmpeg_path
+    args.ffprobe = ffprobe_path
 
     cfg = EvalConfig(
         reference=args.reference,
@@ -4286,9 +4392,10 @@ def main():
         enable_ssim=not args.no_ssim,
         enable_avqt=args.avqt,
         avqt_path=args.avqt_path,
-        ffmpeg_path=args.ffmpeg,
-        ffprobe_path=args.ffprobe,
+        ffmpeg_path=ffmpeg_path,
+        ffprobe_path=ffprobe_path,
         vmaf_model=args.vmaf_model,
+        vmaf_accel=args.vmaf_accel,
         keep_encoded=args.keep_encoded,
         threads=args.threads,
         hw_accel=args.hw_accel,
@@ -4337,7 +4444,7 @@ def main():
     log.info("Codec     : %s (preset=%s)", cfg.codec, cfg.preset)
 
     # ── Source validation (always runs; --validate exits after report) ────────
-    validation = validate_source(args.reference, ffprobe_path=args.ffprobe)
+    validation = validate_source(args.reference, ffprobe_path=ffprobe_path)
     validation.print_report()
     if not validation.ok:
         log.error("Source validation failed — aborting. Fix errors above and retry.")
@@ -4351,6 +4458,7 @@ def main():
     log.info("Metrics   : VMAF=%s  PSNR=%s  SSIM=%s  AVQT=%s",
              cfg.enable_vmaf, cfg.enable_psnr, cfg.enable_ssim, cfg.enable_avqt)
     log.info("HW Accel  : %s  Jobs=%d", cfg.hw_accel, cfg.parallel_jobs)
+    log.info("FFmpeg    : %s", cfg.ffmpeg_path)
 
     # Shared DO config builder (used by both oracle and learned-controller modes)
     def _build_do_cfg() -> DynamicOptimizerConfig:

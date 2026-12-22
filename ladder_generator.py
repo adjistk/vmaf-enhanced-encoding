@@ -86,6 +86,8 @@ try:
         detect_boundaries_pyscenedetect,
         get_keyframe_frames,
         _auto_configure_metrics,
+        resolve_ffmpeg_path,
+        resolve_ffprobe_path,
     )
     HAS_PIPELINE = True
 except ImportError as e:
@@ -510,6 +512,7 @@ class LadderGenerator:
         scene_threshold: float = 27.0,
         detector:      str   = "pyscenedetect",
         min_chunk_s:   float = 2.0,
+        vmaf_accel:    str   = "auto",
     ) -> LadderResult:
         """
         Generate a content-adaptive ladder for source_path.
@@ -555,6 +558,7 @@ class LadderGenerator:
         cfg.codec        = codec
         cfg.preset       = preset
         cfg.output_dir   = output_dir
+        cfg.vmaf_accel   = vmaf_accel
 
         cfg.color_meta = probe_color_metadata(cfg)
         _auto_configure_metrics(cfg)
@@ -900,6 +904,7 @@ def _encode_ladder_renditions(
     cfg.ffprobe_path = args.ffprobe_path
     cfg.codec        = args.codec
     cfg.preset       = args.preset
+    cfg.vmaf_accel   = getattr(args, "vmaf_accel", "auto")
     cfg.color_meta   = probe_color_metadata(cfg)
     _auto_configure_metrics(cfg)
 
@@ -1011,8 +1016,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-chunk-duration", type=float, default=2.0, metavar="S")
 
     # Tool paths
-    p.add_argument("--ffmpeg",  default="ffmpeg",  dest="ffmpeg_path")
-    p.add_argument("--ffprobe", default="ffprobe", dest="ffprobe_path")
+    p.add_argument("--ffmpeg",  default="",  dest="ffmpeg_path",
+                   help="Path to ffmpeg binary (default: AVENC_FFMPEG env var, else 'ffmpeg')")
+    p.add_argument("--ffprobe", default="", dest="ffprobe_path",
+                   help="Path to ffprobe binary (default: AVENC_FFPROBE env var, else sibling of ffmpeg)")
+    p.add_argument("--vmaf-accel", default="auto", choices=["auto", "cuda", "cpu"],
+                   help="VMAF feature extraction backend: auto (CUDA if FFmpeg has libvmaf_cuda), cuda, or cpu")
 
     return p
 
@@ -1026,6 +1035,8 @@ def main():
         sys.exit(1)
 
     args = build_parser().parse_args()
+    args.ffmpeg_path  = resolve_ffmpeg_path(args.ffmpeg_path)
+    args.ffprobe_path = resolve_ffprobe_path(args.ffprobe_path, args.ffmpeg_path)
 
     # Load model
     if not os.path.exists(args.model):
@@ -1052,6 +1063,7 @@ def main():
         scene_threshold  = args.scene_threshold,
         detector         = args.detector,
         min_chunk_s      = args.min_chunk_duration,
+        vmaf_accel       = args.vmaf_accel,
     )
 
     print_ladder_report(result)
