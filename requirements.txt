@@ -1,0 +1,7 @@
+# Core Python dependencies for vmaf-enhanced-encoding
+# FFmpeg with libvmaf is a system dependency (not installable via pip).
+
+numpy>=1.24
+matplotlib>=3.7
+scenedetect>=0.6.4
+opencv-python>=4.8

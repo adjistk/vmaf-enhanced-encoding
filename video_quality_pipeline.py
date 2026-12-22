@@ -334,10 +334,11 @@ class LaneSpec:
 
     @property
     def label(self) -> str:
+        res = f"_{self.width}x{self.height}" if self.width and self.height else ""
         if self.crf is not None:
-            return f"crf{self.crf}"
+            return f"crf{self.crf}{res}"
         if self.bitrate_kbps is not None:
-            return f"{int(self.bitrate_kbps)}kbps"
+            return f"{int(self.bitrate_kbps)}kbps{res}"
         return "unknown"
 
 
@@ -361,6 +362,22 @@ def _ffmpeg_version_tuple(ffmpeg_path: str) -> tuple:
     except Exception:
         pass
     return (0, 0)
+
+
+def _ffmpeg_has_enc_filter(ffmpeg_path: str) -> bool:
+    """Return True if the FFmpeg build provides the 'enc' filter needed for in-loop VMAF."""
+    try:
+        r = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-filters"],
+            capture_output=True, text=True, timeout=10,
+        )
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "enc":
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _build_normalise_chain() -> str:
@@ -533,20 +550,31 @@ def encode_multilane_with_vmaf(
     if not lanes:
         return {}
 
-    # ── Version check — in-loop decode requires FFmpeg 7.0+ ──────────────────
+    # ── Capability check — in-loop decode requires FFmpeg 7.0+ and enc filter ─
     major, minor = _ffmpeg_version_tuple(cfg.ffmpeg_path)
-    if major < 7:
+    if major < 7 or not _ffmpeg_has_enc_filter(cfg.ffmpeg_path):
+        reason = (
+            f"FFmpeg {major}.{minor} is older than 7.0"
+            if major < 7 else
+            f"FFmpeg {major}.{minor} build has no 'enc' filter"
+        )
         log.warning(
-            "In-loop VMAF requires FFmpeg 7.0+ (found %d.%d). "
-            "Falling back to encode_multilane() + sequential VMAF.", major, minor,
+            "In-loop VMAF unavailable (%s). "
+            "Falling back to encode_multilane() + sequential VMAF.", reason,
         )
         encode_multilane(cfg, lanes, source_override=source_override)
         results = {}
         for lane in lanes:
             ok = os.path.exists(lane.output_path)
             vmaf_data = {}
-            if ok and lane.vmaf_log_path and cfg.enable_vmaf:
-                vmaf_data = run_ffmpeg_metrics(cfg, lane.output_path, lane.vmaf_log_path)
+            if ok and lane.vmaf_log_path and (
+                cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
+            ):
+                vmaf_data = run_ffmpeg_metrics(
+                    cfg, lane.output_path, lane.vmaf_log_path,
+                    reference_override=source_override or cfg.reference,
+                    ref_scale=(lane.width, lane.height) if lane.width and lane.height else None,
+                )
             br = probe_bitrate(cfg, lane.output_path) if ok else 0.0
             results[lane.label] = {
                 "encode_ok":    ok,
@@ -569,10 +597,13 @@ def encode_multilane_with_vmaf(
         opts = f"log_fmt=json:log_path={log_path}"
         if cfg.vmaf_model:
             opts += f":model=path={cfg.vmaf_model}"
+        features = []
         if cfg.enable_psnr:
-            opts += ":feature=name=psnr"
+            features.append("name=psnr")
         if cfg.enable_ssim:
-            opts += ":feature=name=float_ssim"
+            features.append("name=float_ssim")
+        if features:
+            opts += ":feature=" + "|".join(features)
         return f"libvmaf={opts}"
 
     # ── Filter graph ─────────────────────────────────────────────────────────
@@ -592,8 +623,11 @@ def encode_multilane_with_vmaf(
         if lane.width and lane.height:
             filter_parts.append(f"[v{i}]scale={lane.width}:{lane.height}[vs{i}]")
             enc_in = f"[vs{i}]"
+            filter_parts.append(f"[ref{i}]scale={lane.width}:{lane.height}[refs{i}]")
+            ref_in = f"[refs{i}]"
         else:
             enc_in = f"[v{i}]"
+            ref_in = f"[ref{i}]"
 
         # Encoder → enc_out label
         enc_out = f"[enc{i}]"
@@ -621,7 +655,7 @@ def encode_multilane_with_vmaf(
         # VMAF branch — apply HDR normalisation if needed
         if hdr:
             filter_parts.append(f"{dec_out}{normalise}[dist_n{i}]")
-            filter_parts.append(f"[ref{i}]{normalise}[ref_n{i}]")
+            filter_parts.append(f"{ref_in}{normalise}[ref_n{i}]")
             filter_parts.append(
                 f"[dist_n{i}][ref_n{i}]{_vmaf_filter(lane.vmaf_log_path)}"
             )
@@ -629,13 +663,13 @@ def encode_multilane_with_vmaf(
             bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
             if bit_depth > 8:
                 filter_parts.append(f"{dec_out}format=yuv420p[dist_8{i}]")
-                filter_parts.append(f"[ref{i}]format=yuv420p[ref_8{i}]")
+                filter_parts.append(f"{ref_in}format=yuv420p[ref_8{i}]")
                 filter_parts.append(
                     f"[dist_8{i}][ref_8{i}]{_vmaf_filter(lane.vmaf_log_path)}"
                 )
             else:
                 filter_parts.append(
-                    f"{dec_out}[ref{i}]{_vmaf_filter(lane.vmaf_log_path)}"
+                    f"{dec_out}{ref_in}{_vmaf_filter(lane.vmaf_log_path)}"
                 )
 
     filter_complex = ";".join(filter_parts)
@@ -682,8 +716,14 @@ def encode_multilane_with_vmaf(
         for lane in lanes:
             ok = os.path.exists(lane.output_path)
             vmaf_data = {}
-            if ok and lane.vmaf_log_path and cfg.enable_vmaf:
-                vmaf_data = run_ffmpeg_metrics(cfg, lane.output_path, lane.vmaf_log_path)
+            if ok and lane.vmaf_log_path and (
+                cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
+            ):
+                vmaf_data = run_ffmpeg_metrics(
+                    cfg, lane.output_path, lane.vmaf_log_path,
+                    reference_override=source_override or cfg.reference,
+                    ref_scale=(lane.width, lane.height) if lane.width and lane.height else None,
+                )
             br = probe_bitrate(cfg, lane.output_path) if ok else 0.0
             outcomes[lane.label] = {
                 "encode_ok":    ok,
@@ -1011,10 +1051,19 @@ def run_ffmpeg_metrics(
     cfg: EvalConfig,
     distorted_path: str,
     json_out: str,
+    reference_override: str = "",
+    ref_scale: Optional[tuple] = None,
 ) -> dict:
     """
     Run VMAF (+ optionally PSNR/SSIM) via ffmpeg's libvmaf filter.
     Returns dict with mean scores and per-frame lists.
+
+    reference_override : use this file instead of cfg.reference as the quality
+                         reference (used when encoding a chunk clip or ladder
+                         rendition).
+    ref_scale          : optional (width, height) tuple. Scales the reference
+                         branch to match a downscaled distorted rendition so
+                         libvmaf receives identically sized inputs.
 
     HDR normalisation (cfg.hdr_vmaf_normalise=True):
       Standard VMAF was trained on 8-bit SDR BT.709 content. Feeding it raw
@@ -1037,61 +1086,69 @@ def run_ffmpeg_metrics(
       (the tone-mapping step compresses the HDR range non-linearly), but they
       are internally consistent — which is what the optimizer needs.
     """
+    ref_path = reference_override or cfg.reference
+
     # Build libvmaf filter string
     vmaf_opts = "log_fmt=json:log_path={log}".format(log=json_out)
     if cfg.vmaf_model:
         vmaf_opts += f":model=path={cfg.vmaf_model}"
+    metric_features = []
     if cfg.enable_psnr:
-        vmaf_opts += ":feature=name=psnr"
+        metric_features.append("name=psnr")
     if cfg.enable_ssim:
-        vmaf_opts += ":feature=name=float_ssim"
+        metric_features.append("name=float_ssim")
+    if metric_features:
+        vmaf_opts += ":feature=" + "|".join(metric_features)
     libvmaf_filter = f"libvmaf={vmaf_opts}"
 
-    if cfg.hdr_vmaf_normalise:
-        # Two-step PQ → linear → BT.709 normalisation applied to both streams
-        # independently before they reach libvmaf. Each step:
-        #   zscale=t=linear:npl=203  — EOTF (PQ → linear, float, npl anchors ref white)
-        #   format=gbrpf32le         — explicit float planar format for second zscale
-        #   zscale=tin=linear:t=bt709:p=bt709:m=bt709:r=tv — OETF (linear → BT.709)
-        #   format=yuv420p           — 8-bit output that libvmaf is calibrated for
-        #
-        # tin=linear on the second zscale explicitly signals the input transfer so
-        # zscale doesn't re-read the (now stale) stream metadata from the container.
-        normalise = (
-            "zscale=t=linear:npl=203,"
-            "format=gbrpf32le,"
-            "zscale=tin=linear:t=bt709:p=bt709:m=bt709:r=tv,"
-            "format=yuv420p"
-        )
-        filter_complex = (
-            f"[0:v]{normalise}[dist_n];"
-            f"[1:v]{normalise}[ref_n];"
-            f"[dist_n][ref_n]{libvmaf_filter}"
-        )
-        log.info("Running FFmpeg VMAF metrics (HDR PQ→linear→BT.709 normalisation) …")
-    else:
-        # scale2ref is deprecated and broken in recent FFmpeg builds — remove it.
-        # Distorted is always encoded from the reference at the same resolution,
-        # so no scaling is needed.  For 10-bit sources, convert to yuv420p so
-        # libvmaf's feature extractors receive the 8-bit format they expect.
+    # Two-step PQ → linear → BT.709 normalisation (used only for HDR sources).
+    normalise = (
+        "zscale=t=linear:npl=203,"
+        "format=gbrpf32le,"
+        "zscale=tin=linear:t=bt709:p=bt709:m=bt709:r=tv,"
+        "format=yuv420p"
+    )
+
+    scale_ref = ""
+    if ref_scale and ref_scale[0] and ref_scale[1]:
+        scale_ref = f"scale={ref_scale[0]}:{ref_scale[1]}"
+
+    def _build_fc(vmaf_filter: str) -> str:
+        if scale_ref:
+            ref_prefix = f"[1:v]{scale_ref}[ref_scaled];"
+            ref_label = "[ref_scaled]"
+        else:
+            ref_prefix = ""
+            ref_label = "[1:v]"
+        if cfg.hdr_vmaf_normalise:
+            return (
+                ref_prefix
+                + f"[0:v]{normalise}[dist_n];"
+                + f"{ref_label}{normalise}[ref_n];"
+                + f"[dist_n][ref_n]{vmaf_filter}"
+            )
         bit_depth = (cfg.color_meta or {}).get("bit_depth", 8)
         if bit_depth > 8:
-            # Output label must follow the last filter directly — no comma separator.
             to8 = "format=yuv420p"
-            filter_complex = (
-                f"[0:v]{to8}[dist_8];"
-                f"[1:v]{to8}[ref_8];"
-                f"[dist_8][ref_8]{libvmaf_filter}"
+            return (
+                ref_prefix
+                + f"[0:v]{to8}[dist_8];"
+                + f"{ref_label}{to8}[ref_8];"
+                + f"[dist_8][ref_8]{vmaf_filter}"
             )
-        else:
-            filter_complex = f"[0:v][1:v]{libvmaf_filter}"
+        return ref_prefix + f"[0:v]{ref_label}{vmaf_filter}"
+
+    filter_complex = _build_fc(libvmaf_filter)
+    if cfg.hdr_vmaf_normalise:
+        log.info("Running FFmpeg VMAF metrics (HDR PQ→linear→BT.709 normalisation) …")
+    else:
         log.info("Running FFmpeg VMAF metrics …")
 
     def _run_vmaf_cmd(fc: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [cfg.ffmpeg_path, "-y",
              "-i", distorted_path,
-             "-i", cfg.reference,
+             "-i", ref_path,
              "-filter_complex", fc,
              "-f", "null", "-"],
             capture_output=True, text=True,
@@ -1118,25 +1175,15 @@ def run_ffmpeg_metrics(
             )
             # Rebuild filter without model_path in libvmaf opts
             vmaf_opts_fallback = "log_fmt=json:log_path={log}".format(log=json_out)
+            fallback_features = []
             if cfg.enable_psnr:
-                vmaf_opts_fallback += ":feature=name=psnr"
+                fallback_features.append("name=psnr")
             if cfg.enable_ssim:
-                vmaf_opts_fallback += ":feature=name=float_ssim"
+                fallback_features.append("name=float_ssim")
+            if fallback_features:
+                vmaf_opts_fallback += ":feature=" + "|".join(fallback_features)
             lv_fallback = f"libvmaf={vmaf_opts_fallback}"
-            if cfg.hdr_vmaf_normalise:
-                fc_fallback = (
-                    f"[0:v]{normalise}[dist_n];"
-                    f"[1:v]{normalise}[ref_n];"
-                    f"[dist_n][ref_n]{lv_fallback}"
-                )
-            elif (cfg.color_meta or {}).get("bit_depth", 8) > 8:
-                fc_fallback = (
-                    f"[0:v]format=yuv420p[dist_8];"
-                    f"[1:v]format=yuv420p[ref_8];"
-                    f"[dist_8][ref_8]{lv_fallback}"
-                )
-            else:
-                fc_fallback = f"[0:v][1:v]{lv_fallback}"
+            fc_fallback = _build_fc(lv_fallback)
             result = _run_vmaf_cmd(fc_fallback)
 
     if result.returncode != 0:
@@ -1857,69 +1904,18 @@ def build_chunks(
 # Pipeline Orchestration
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _process_single(
-    cfg: EvalConfig,
-    mode: str,
-    value,
-    ref_name: str,
-) -> Optional[QualityResult]:
-    """Encode and evaluate one variant. Safe to call from multiple threads."""
-    if mode == "crf":
-        label = f"crf{value}"
-        enc_path = os.path.join(cfg.output_dir, f"{ref_name}_{label}.mp4")
-        ok = encode_video(cfg, enc_path, crf=value)
-    else:
-        label = f"{int(value)}kbps"
-        enc_path = os.path.join(cfg.output_dir, f"{ref_name}_{label}.mp4")
-        ok = encode_video(cfg, enc_path, bitrate_kbps=value)
-
-    if not ok:
-        log.warning("Skipping %s (encode failed)", label)
-        return None
-
-    result = QualityResult(
-        label=label,
-        bitrate_kbps=probe_bitrate(cfg, enc_path),
-        target_bitrate_kbps=value if mode == "bitrate" else None,
-        crf=value if mode == "crf" else None,
-        file_size_bytes=os.path.getsize(enc_path),
-        output_path=enc_path,
-    )
-
-    # VMAF / PSNR / SSIM
-    if cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim:
-        vmaf_log = os.path.join(cfg.output_dir, f"{ref_name}_{label}_vmaf.json")
-        metrics = run_ffmpeg_metrics(cfg, enc_path, vmaf_log)
-        result.vmaf = metrics.get("vmaf")
-        result.psnr = metrics.get("psnr")
-        result.ssim = metrics.get("ssim")
-        result.vmaf_frames = metrics.get("vmaf_frames", [])
-        result.psnr_frames = metrics.get("psnr_frames", [])
-
-    # AVQT
-    if cfg.enable_avqt:
-        avqt_csv = os.path.join(cfg.output_dir, f"{ref_name}_{label}_avqt.csv")
-        avqt_data = run_avqt(cfg, enc_path, avqt_csv)
-        result.avqt = avqt_data.get("avqt")
-        result.avqt_frames = avqt_data.get("avqt_frames", [])
-
-    log.info(
-        "  %-12s  BR=%.0f kbps  VMAF=%s  PSNR=%s  AVQT=%s",
-        label,
-        result.bitrate_kbps,
-        f"{result.vmaf:.2f}" if result.vmaf is not None else "N/A",
-        f"{result.psnr:.2f}" if result.psnr is not None else "N/A",
-        f"{result.avqt:.2f}" if result.avqt is not None else "N/A",
-    )
-
-    if not cfg.keep_encoded:
-        _safe_remove(enc_path)
-
-    return result
+def _sweep_label(mode: str, value) -> str:
+    return f"crf{value}" if mode == "crf" else f"{int(value)}kbps"
 
 
 def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
-    """Run full encode + evaluate pipeline. Returns list of QualityResult."""
+    """Run full encode + evaluate pipeline. Returns list of QualityResult.
+
+    The sweep is encoded with encode_multilane() — one decode pass fans out to
+    all variants.  When VMAF/PSNR/SSIM are requested, encode_multilane_with_vmaf()
+    measures them in-loop if the FFmpeg build supports it, otherwise it falls
+    back to multi-lane encode + sequential metric passes.
+    """
     os.makedirs(cfg.output_dir, exist_ok=True)
 
     # Probe source color/HDR metadata once — propagated to all encodes via cfg.color_meta.
@@ -1929,18 +1925,95 @@ def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
     _warn_codec_mismatch(cfg)
 
     sweep = [("crf", v) for v in cfg.crfs] if cfg.crfs else [("bitrate", v) for v in cfg.bitrates_kbps]
+    if not sweep:
+        return []
     ref_name = Path(cfg.reference).stem
 
-    results = []
-    with ThreadPoolExecutor(max_workers=max(1, cfg.parallel_jobs)) as executor:
-        futures = {
-            executor.submit(_process_single, cfg, mode, value, ref_name): (mode, value)
-            for mode, value in sweep
-        }
-        for future in as_completed(futures):
-            r = future.result()
-            if r is not None:
-                results.append(r)
+    lanes: list[LaneSpec] = []
+    lane_meta = []
+    for mode, value in sweep:
+        label = _sweep_label(mode, value)
+        enc_path = os.path.join(cfg.output_dir, f"{ref_name}_{label}.mp4")
+        vmaf_log = os.path.join(cfg.output_dir, f"{ref_name}_{label}_vmaf.json")
+        lane = LaneSpec(
+            crf=value if mode == "crf" else None,
+            bitrate_kbps=value if mode == "bitrate" else None,
+            output_path=enc_path,
+            vmaf_log_path=vmaf_log,
+        )
+        lanes.append(lane)
+        lane_meta.append((mode, value, label, enc_path, vmaf_log))
+
+    wants_metrics = cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
+    if wants_metrics:
+        outcomes = encode_multilane_with_vmaf(cfg, lanes)
+    else:
+        enc_ok = encode_multilane(cfg, lanes)
+        outcomes = {}
+        for lane in lanes:
+            ok = bool(enc_ok.get(lane.label))
+            outcomes[lane.label] = {
+                "encode_ok":    ok,
+                "vmaf":         None,
+                "psnr":         None,
+                "ssim":         None,
+                "bitrate_kbps": probe_bitrate(cfg, lane.output_path) if ok else 0.0,
+            }
+
+    results: list[QualityResult] = []
+    for lane, (mode, value, label, enc_path, vmaf_log) in zip(lanes, lane_meta):
+        outcome = outcomes.get(lane.label, {})
+        ok = outcome.get("encode_ok", False)
+        if not ok:
+            log.warning("Skipping %s (encode failed)", label)
+            continue
+
+        enc_exists = os.path.exists(enc_path)
+        result = QualityResult(
+            label=label,
+            bitrate_kbps=outcome.get("bitrate_kbps") or (
+                probe_bitrate(cfg, enc_path) if enc_exists else 0.0
+            ),
+            target_bitrate_kbps=value if mode == "bitrate" else None,
+            crf=value if mode == "crf" else None,
+            file_size_bytes=os.path.getsize(enc_path) if enc_exists else 0,
+            output_path=enc_path,
+        )
+
+        # Per-frame data for temporal plots comes from the VMAF JSON log.
+        if wants_metrics:
+            metrics = {}
+            if os.path.exists(vmaf_log):
+                try:
+                    metrics = parse_vmaf_log(vmaf_log)
+                except Exception as e:
+                    log.warning("Could not parse VMAF log %s: %s", vmaf_log, e)
+            result.vmaf = metrics.get("vmaf") if metrics.get("vmaf") is not None else outcome.get("vmaf")
+            result.psnr = metrics.get("psnr") if metrics.get("psnr") is not None else outcome.get("psnr")
+            result.ssim = metrics.get("ssim") if metrics.get("ssim") is not None else outcome.get("ssim")
+            result.vmaf_frames = metrics.get("vmaf_frames", [])
+            result.psnr_frames = metrics.get("psnr_frames", [])
+
+        # AVQT
+        if cfg.enable_avqt and enc_exists:
+            avqt_csv = os.path.join(cfg.output_dir, f"{ref_name}_{label}_avqt.csv")
+            avqt_data = run_avqt(cfg, enc_path, avqt_csv)
+            result.avqt = avqt_data.get("avqt")
+            result.avqt_frames = avqt_data.get("avqt_frames", [])
+
+        log.info(
+            "  %-12s  BR=%.0f kbps  VMAF=%s  PSNR=%s  AVQT=%s",
+            label,
+            result.bitrate_kbps,
+            f"{result.vmaf:.2f}" if result.vmaf is not None else "N/A",
+            f"{result.psnr:.2f}" if result.psnr is not None else "N/A",
+            f"{result.avqt:.2f}" if result.avqt is not None else "N/A",
+        )
+
+        if not cfg.keep_encoded:
+            _safe_remove(enc_path)
+
+        results.append(result)
 
     results.sort(key=lambda r: r.bitrate_kbps)
     return results
@@ -2549,7 +2622,9 @@ def export_training_data(chunk_results: list, path: str) -> None:
       3. Run --model-path model.json --bit-budget-kbps 2000            (O(1) encode/chunk)
     """
     n_written = 0
-    with open(path, "w") as f:
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with open(path, "a") as f:
         for cr in sorted(chunk_results, key=lambda x: x.chunk.index):
             if not cr.features:
                 continue   # chunk had no source path — cannot train on it
@@ -3993,7 +4068,7 @@ def plot_temporal(results: list[QualityResult], output_dir: str, title_prefix: s
         ax.set_facecolor("#1e293b")
         ax.grid(color="#334155", linestyle="--", linewidth=0.5, alpha=0.6)
 
-        cmap = plt.cm.get_cmap("plasma", len(variants))
+        cmap = plt.get_cmap("plasma", len(variants))
         for i, r in enumerate(variants):
             frames = getattr(r, f"{metric}_frames")
             ax.plot(
@@ -4181,6 +4256,38 @@ def main():
         hdr_vmaf_normalise_locked=args.hdr_vmaf_normalise or args.no_hdr_vmaf_normalise,
     )
 
+    # ── Train-model-only mode ─────────────────────────────────────────────────
+    # python pipeline.py placeholder.mov --train-model model.json --training-data records.jsonl
+    # This mode never reads the reference path, so it runs before source validation.
+    if args.train_model:
+        if not args.training_data:
+            log.error("--train-model requires --training-data <path_to_jsonl>")
+            return
+        if not HAS_NUMPY:
+            log.error("--train-model requires numpy.  pip install numpy")
+            return
+        log.info("=== Training RDCurveModel from %s ===", args.training_data)
+        records = []
+        try:
+            with open(args.training_data) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        records.append(json.loads(line))
+        except OSError as e:
+            log.error("Could not read training data %s: %s", args.training_data, e)
+            return
+        log.info("  Loaded %d training records", len(records))
+        model = RDCurveModel()
+        try:
+            model.fit(records)
+        except ValueError as e:
+            log.error("Training failed: %s", e)
+            return
+        model.save(args.train_model)
+        log.info("=== Model saved → %s ===", args.train_model)
+        return
+
     log.info("=== Video Quality Evaluation Pipeline ===")
     log.info("Reference : %s", cfg.reference)
     log.info("Codec     : %s (preset=%s)", cfg.codec, cfg.preset)
@@ -4200,29 +4307,6 @@ def main():
     log.info("Metrics   : VMAF=%s  PSNR=%s  SSIM=%s  AVQT=%s",
              cfg.enable_vmaf, cfg.enable_psnr, cfg.enable_ssim, cfg.enable_avqt)
     log.info("HW Accel  : %s  Jobs=%d", cfg.hw_accel, cfg.parallel_jobs)
-
-    # ── Train-model-only mode ─────────────────────────────────────────────────
-    # python pipeline.py <any_ref> --train-model model.json --training-data records.jsonl
-    if args.train_model:
-        if not args.training_data:
-            log.error("--train-model requires --training-data <path_to_jsonl>")
-            return
-        if not HAS_NUMPY:
-            log.error("--train-model requires numpy.  pip install numpy")
-            return
-        log.info("=== Training RDCurveModel from %s ===", args.training_data)
-        records = []
-        with open(args.training_data) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
-        log.info("  Loaded %d training records", len(records))
-        model = RDCurveModel()
-        model.fit(records)
-        model.save(args.train_model)
-        log.info("=== Model saved → %s ===", args.train_model)
-        return
 
     # Shared DO config builder (used by both oracle and learned-controller modes)
     def _build_do_cfg() -> DynamicOptimizerConfig:

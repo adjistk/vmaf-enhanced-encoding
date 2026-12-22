@@ -29,7 +29,7 @@ Source video
 
 Training records (accumulated across titles)
     │
-    └── RDCurveModel.train()
+    └── RDCurveModel.fit()
             ├── Fits RD curves per chunk
             ├── Extracts content features (SI, TI, luma, luma range)
             └── OLS regression: features → curve parameters
@@ -127,7 +127,7 @@ Input → split=14 ─┬─ encoder[CRF 16] ─┬─ output_crf16.mp4
                   └─ ...
 ```
 
-For HDR sources the PQ→linear→BT.709 normalisation chain is applied inline to both the decoded distorted output and the reference branch before libvmaf, matching the existing HDR measurement behaviour exactly. Requires FFmpeg 7.0+ for in-loop decode; falls back gracefully to sequential encode + VMAF on older versions.
+For HDR sources the PQ→linear→BT.709 normalisation chain is applied inline to both the decoded distorted output and the reference branch before libvmaf, matching the existing HDR measurement behaviour exactly. Requires FFmpeg 7.0+ with the `enc` filter; builds without it fall back gracefully to multi-lane encode + sequential VMAF passes. The same multi-lane encoder drives the standard sweep, the dynamic optimizer's per-chunk sweep, and ladder `--encode`.
 
 The `LaneSpec` dataclass provides the interface between oracle sweep logic and the encoder — CRF or bitrate, output path, optional VMAF log path, optional resolution override. All existing helper functions for quality flags, presets, pixel formats, and colour metadata are reused.
 
@@ -155,7 +155,7 @@ The `TitleBudgetAllocator` uses Lagrange multiplier optimization to distribute a
 
 ### Run Manifest
 
-Every run writes `run_manifest.json` to the output directory capturing:
+Every pipeline run writes `run_manifest.json` to the output directory capturing:
 - Exact command line
 - Source technical metadata (resolution, fps, codec, color TRC, HDR metadata)
 - HDR normalisation decision and reason
@@ -195,10 +195,11 @@ pip install -r requirements.txt
 - Python 3.10+
 - FFmpeg with libvmaf (`brew install ffmpeg-full` on macOS, or build from source with `--enable-libvmaf`)
 - libvmaf 2.x or 3.x
+- Python packages from `requirements.txt`: `numpy`, `matplotlib`, `scenedetect` + `opencv-python`
+  (PySceneDetect and OpenCV are optional at runtime — the pipeline falls back to FFmpeg
+  shot detection and skips RD plots if they are missing)
 
 **Optional:**
-- `scenedetect[opencv]` — PySceneDetect for shot boundary detection (`pip install scenedetect[opencv]`)
-- `matplotlib` + `numpy` — RD curve graphs and BD-rate tables
 - `torch` / HuggingFace `transformers` — for future CNN/transformer feature extraction
 
 Verify your FFmpeg has libvmaf:
@@ -376,7 +377,7 @@ Ladder generator produces in `--output-dir`:
 | `master.m3u8` | HLS master playlist |
 | `manifest.mpd` | DASH MPD |
 | `{rung_label}/media.m3u8` | Per-rung HLS media playlist (stub) |
-| `{rung_label}/chunk_NNNN.mp4` | Encoded chunks per rung (with `--encode`) |
+| `{rung_label}/chunk_NNNN.mp4` | Frame-exact encoded chunks per rung (with `--encode`) |
 | `{rung_label}/vmaf_NNNN.json` | Per-chunk VMAF logs per rung (with `--encode`) |
 
 ---

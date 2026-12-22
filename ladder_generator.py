@@ -82,6 +82,10 @@ try:
         build_chunks,
         validate_source,
         encode_multilane_with_vmaf,
+        detect_boundaries_ffmpeg,
+        detect_boundaries_pyscenedetect,
+        get_keyframe_frames,
+        _auto_configure_metrics,
     )
     HAS_PIPELINE = True
 except ImportError as e:
@@ -156,6 +160,8 @@ class LadderResult:
     source_height: int    = 0
     source_fps:    float  = 0.0
     source_codec:  str    = ""
+    encoding_codec: str   = "libx264"
+    video_range:   str    = "SDR"   # SDR, PQ, or HLG
     duration_s:    float  = 0.0
     chunk_count:   int    = 0
     generation_time_s: float = 0.0
@@ -164,6 +170,8 @@ class LadderResult:
         return {
             "source":          self.source_path,
             "source_codec":    self.source_codec,
+            "encoding_codec":  self.encoding_codec,
+            "video_range":     self.video_range,
             "resolution":      f"{self.source_width}x{self.source_height}",
             "fps":             self.source_fps,
             "duration_s":      round(self.duration_s, 3),
@@ -408,6 +416,61 @@ def _per_shot_crfs_for_rung(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Source helpers
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _prepare_chunks(cfg: "EvalConfig", do_cfg: "DynamicOptimizerConfig") -> list:
+    """Run shot detection, read keyframes, and build frame-exact chunks."""
+    os.makedirs(do_cfg.chunk_dir, exist_ok=True)
+    if do_cfg.detector == "pyscenedetect":
+        boundaries = detect_boundaries_pyscenedetect(cfg, do_cfg)
+    else:
+        boundaries = detect_boundaries_ffmpeg(cfg, do_cfg)
+    kf_frames = get_keyframe_frames(cfg)
+    if not kf_frames:
+        log.warning(
+            "Could not read source keyframes; preroll windows will start at boundary."
+        )
+    return build_chunks(cfg, do_cfg, boundaries, kf_frames)
+
+
+def _video_range_label(color_meta: dict) -> str:
+    """Map source transfer characteristic to an HLS VIDEO-RANGE value."""
+    trc = (color_meta or {}).get("color_trc") or ""
+    if trc == "smpte2084":
+        return "PQ"
+    if trc == "arib-std-b67":
+        return "HLG"
+    return "SDR"
+
+
+def _codec_string(codec: str, height: int) -> str:
+    """Return an RFC 6381 / HLS codec string for the configured encoder."""
+    codec = (codec or "").lower()
+    if codec in ("libx264", "h264_videotoolbox", "h264_nvenc", "h264_qsv", "h264_amf") \
+            or "264" in codec:
+        if height >= 2160:
+            return "avc1.640033"   # High@L5.1
+        if height > 720:
+            return "avc1.640028"   # High@L4.0
+        return "avc1.64001f"       # High@L3.1
+    if codec in ("libx265", "hevc_videotoolbox", "hevc_nvenc", "hevc_qsv", "hevc_amf") \
+            or "265" in codec or "hevc" in codec:
+        if height >= 2160:
+            level = 153             # 5.1
+        elif height > 720:
+            level = 120             # 4.0
+        else:
+            level = 93              # 3.1
+        return f"hvc1.1.6.L{level}.90"
+    if "av1" in codec:
+        return "av01.0.08M.08"
+    if "vp9" in codec:
+        return "vp09.00.31.08"
+    return "avc1.640028"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Ladder Generator
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -494,6 +557,7 @@ class LadderGenerator:
         cfg.output_dir   = output_dir
 
         cfg.color_meta = probe_color_metadata(cfg)
+        _auto_configure_metrics(cfg)
         meta = cfg.color_meta or {}
         source_height = int(meta.get("height") or 1080)
         source_width  = int(meta.get("width")  or 1920)
@@ -521,7 +585,7 @@ class LadderGenerator:
             detector             = detector,
             chunk_dir            = os.path.join(output_dir, "chunks"),
         )
-        chunks = build_chunks(cfg, do_cfg)
+        chunks = _prepare_chunks(cfg, do_cfg)
         log.info("  %d chunks detected", len(chunks))
 
         # ── 4. Per-chunk feature extraction ───────────────────────────────────
@@ -603,6 +667,8 @@ class LadderGenerator:
             source_height      = source_height,
             source_fps         = source_fps,
             source_codec       = source_codec,
+            encoding_codec     = codec,
+            video_range        = _video_range_label(meta),
             duration_s         = duration_s,
             chunk_count        = len(chunks),
             generation_time_s  = time.time() - t_start,
@@ -652,13 +718,8 @@ def _write_hls_manifest(result: LadderResult, output_dir: str) -> str:
         avg_bw   = int(rung.predicted_bitrate_kbps * 1000)
         peak_bw  = int(avg_bw * 1.15)   # 15% headroom for VBR peaks
 
-        # Codec string — H.264 baseline/main/high depending on resolution
-        if "264" in str(result.source_codec) or result.source_codec == "unknown":
-            codecs = "avc1.640028,mp4a.40.2"
-        elif "265" in str(result.source_codec) or "hevc" in str(result.source_codec):
-            codecs = "hvc1.1.6.L120.90,mp4a.40.2"
-        else:
-            codecs = "avc1.640028,mp4a.40.2"
+        # Codec string follows the configured encoder and rendition resolution.
+        codecs = f"{_codec_string(result.encoding_codec, rung.resolution_height)},mp4a.40.2"
 
         lines.append(
             f'#EXT-X-STREAM-INF:BANDWIDTH={peak_bw},'
@@ -666,7 +727,7 @@ def _write_hls_manifest(result: LadderResult, output_dir: str) -> str:
             f'RESOLUTION={rung.resolution_str},'
             f'CODECS="{codecs}",'
             f'FRAME-RATE={result.source_fps:.3f},'
-            f'VIDEO-RANGE=SDR'
+            f'VIDEO-RANGE={result.video_range}'
         )
         lines.append(f"{rung.label}/media.m3u8")
         lines.append("")
@@ -713,15 +774,18 @@ def _write_dash_manifest(result: LadderResult, output_dir: str) -> str:
         f'     mediaPresentationDuration="{dur_str}"',
         f'     minBufferTime="PT2S">',
         f'  <Period id="1" duration="{dur_str}">',
-        f'    <AdaptationSet mimeType="video/mp4" codecs="avc1.640028"',
+        f'    <AdaptationSet mimeType="video/mp4"',
         f'                   frameRate="{fps_frac}" segmentAlignment="true"',
         f'                   bitstreamSwitching="true">',
     ]
 
     for rung in result.rungs:
         avg_bw = int(rung.predicted_bitrate_kbps * 1000)
+        codecs = _codec_string(result.encoding_codec, rung.resolution_height)
         lines += [
             f'      <Representation id="{rung.label}"',
+            f'                      mimeType="video/mp4"',
+            f'                      codecs="{codecs}"',
             f'                      bandwidth="{avg_bw}"',
             f'                      width="{rung.resolution_width}"',
             f'                      height="{rung.resolution_height}">',
@@ -781,6 +845,28 @@ def print_ladder_report(result: LadderResult) -> None:
 # Ladder Encoding — multi-lane parallel encode with in-loop VMAF
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _extract_chunk_reference(cfg: "EvalConfig", chunk, out_path: str) -> bool:
+    """Extract a frame-exact lossless reference clip for one shot."""
+    cmd = [
+        cfg.ffmpeg_path, "-y",
+        "-ss", f"{chunk.start_time:.6f}",
+        "-i", cfg.reference,
+        "-t", f"{chunk.duration:.6f}",
+        "-map", "0:v:0", "-an",
+        "-c:v", "ffv1", "-level", "3", "-g", "1",
+        "-frames:v", str(chunk.frame_count),
+        out_path,
+    ]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        log.error(
+            "[Chunk %04d] Reference extraction failed:\n%s",
+            chunk.index, r.stderr[-1500:],
+        )
+        return False
+    return True
+
+
 def _encode_ladder_renditions(
     result:     LadderResult,
     output_dir: str,
@@ -788,10 +874,11 @@ def _encode_ladder_renditions(
 ) -> None:
     """
     Encode all ladder renditions using multi-lane parallel encoding with
-    in-loop VMAF measurement (Meta FFmpeg 8.0 architecture).
+    in-loop VMAF measurement where the FFmpeg build supports it (older builds
+    fall back to parallel encode + sequential VMAF).
 
-    All renditions share a single decode pass. Encoders run in parallel
-    threads. VMAF is measured inline without a separate pass.
+    All renditions for a chunk share a single decode pass. VMAF is measured
+    inline when available without a separate pass.
 
     For each rung, per-chunk CRF assignments from the ladder definition
     are used — different shots within a rung use different CRF values to
@@ -806,7 +893,7 @@ def _encode_ladder_renditions(
                 vmaf_0000.json
                 vmaf_0001.json
                 ...
-                media.m3u8  (updated with real segment references)
+                media.m3u8  (stub written during manifest generation)
     """
     cfg = EvalConfig(reference=result.source_path)
     cfg.ffmpeg_path  = args.ffmpeg_path
@@ -814,6 +901,7 @@ def _encode_ladder_renditions(
     cfg.codec        = args.codec
     cfg.preset       = args.preset
     cfg.color_meta   = probe_color_metadata(cfg)
+    _auto_configure_metrics(cfg)
 
     # Rebuild chunks to get ChunkInfo objects with timing
     do_cfg = DynamicOptimizerConfig(
@@ -822,7 +910,7 @@ def _encode_ladder_renditions(
         detector           = args.detector,
         chunk_dir          = os.path.join(output_dir, "chunks"),
     )
-    chunks = build_chunks(cfg, do_cfg)
+    chunks = _prepare_chunks(cfg, do_cfg)
 
     log.info(
         "Encoding %d rungs × %d chunks = %d total encodes (multi-lane per chunk)",
@@ -857,12 +945,24 @@ def _encode_ladder_renditions(
             )
             lanes.append(lane)
 
-        # Encode all rungs for this chunk in one multi-lane pass with in-loop VMAF
-        outcomes = encode_multilane_with_vmaf(
-            cfg             = cfg,
-            lanes           = lanes,
-            source_override = result.source_path,
-        )
+        # Extract this shot's exact reference clip so encoding and VMAF are
+        # scoped to the chunk rather than the full title.
+        chunk_ref = os.path.join(do_cfg.chunk_dir, f"chunk_{chunk.index:04d}_ref.mkv")
+        if not _extract_chunk_reference(cfg, chunk, chunk_ref):
+            continue
+
+        try:
+            # Encode all rungs for this chunk in one multi-lane pass with VMAF
+            outcomes = encode_multilane_with_vmaf(
+                cfg             = cfg,
+                lanes           = lanes,
+                source_override = chunk_ref,
+            )
+        finally:
+            try:
+                os.remove(chunk_ref)
+            except OSError:
+                pass
 
         # Log per-rung results
         for lane, rung in zip(lanes, result.rungs):
