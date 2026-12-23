@@ -106,7 +106,7 @@ class EvalConfig:
     crfs: list = field(default_factory=lambda: [])  # if set, use CRF sweep instead
     enable_vmaf: bool = True
     enable_psnr: bool = True
-    enable_ssim: bool = True
+    enable_ssim: bool = False
     enable_avqt: bool = False       # requires Apple AVQT tool installed
     avqt_path: str = "avqt"        # path to avqt binary
     ffmpeg_path: str = "ffmpeg"
@@ -2921,13 +2921,16 @@ def encode_chunk_final(
         cmd += _preset_flags(cfg.codec, hw, cfg.preset)
         cmd += _resolve_pix_fmt(cfg.color_meta, encoder, cfg.force_pix_fmt)
         cmd += _build_color_flags(cfg.color_meta, encoder, cfg.preserve_hdr)
-        # -forced_idr 1 promotes forced I-frames to true IDRs so each segment
+        # -forced-idr / -forced_idr promotes forced I-frames to true IDRs so each segment
         # fully resets decoder state — required for clean concat demuxer output.
         # This is a *private encoder option* only understood by nvenc, qsv and
-        # amf hardware encoders.  Software encoders (libx264, libx265) and
-        # VideoToolbox already produce IDRs from force_key_frames by default;
-        # passing -forced_idr to them triggers "Unrecognized option" and aborts.
-        if hw in ("nvenc", "qsv", "amf"):
+        # amf hardware encoders (nvenc spells it with a hyphen, qsv/amf with an
+        # underscore).  Software encoders (libx264, libx265) and VideoToolbox
+        # already produce IDRs from force_key_frames by default; passing the
+        # option to them triggers "Unrecognized option" and aborts.
+        if hw == "nvenc":
+            cmd += ["-forced-idr", "1"]
+        elif hw in ("qsv", "amf"):
             cmd += ["-forced_idr", "1"]
         if cfg.keyframe_interval > 0:
             cmd += ["-g", str(cfg.keyframe_interval)]
@@ -4348,6 +4351,8 @@ HW_CODEC_MAP = {
     ("libx265", "videotoolbox"): "hevc_videotoolbox",
     ("libx264", "nvenc"):        "h264_nvenc",
     ("libx265", "nvenc"):        "hevc_nvenc",
+    ("libaom-av1", "nvenc"):     "av1_nvenc",
+    ("libsvtav1", "nvenc"):      "av1_nvenc",
     ("libx264", "qsv"):          "h264_qsv",
     ("libx265", "qsv"):          "hevc_qsv",
     ("libx264", "amf"):          "h264_amf",
@@ -4428,7 +4433,9 @@ CODEC_PROFILES = {
         },
     },
     "libaom-av1": {
-        "hw_variants":   {},
+        "hw_variants": {
+            "nvenc":        "av1_nvenc",
+        },
         "qt_tag":        "av01",
         "max_bit_depth": 10,
         "hdr_metadata":  True,
@@ -4441,7 +4448,9 @@ CODEC_PROFILES = {
         },
     },
     "libsvtav1": {
-        "hw_variants":   {},
+        "hw_variants": {
+            "nvenc":        "av1_nvenc",
+        },
         "qt_tag":        "av01",
         "max_bit_depth": 10,
         "hdr_metadata":  True,
@@ -5169,7 +5178,9 @@ def build_parser() -> argparse.ArgumentParser:
                    metavar="CRF", help="CRF sweep values (overrides --bitrates)")
     p.add_argument("--no-vmaf", action="store_true", help="Disable VMAF")
     p.add_argument("--no-psnr", action="store_true", help="Disable PSNR")
-    p.add_argument("--no-ssim", action="store_true", help="Disable SSIM")
+    p.add_argument("--ssim", action=argparse.BooleanOptionalAction, default=False,
+                   help="Enable SSIM measurement (disabled by default; "
+                        "libvmaf_cuda's float_ssim feature is by far the slowest part of the sweep)")
     p.add_argument("--avqt", action="store_true", help="Enable AVQT evaluation")
     p.add_argument("--avqt-path", default="avqt", help="Path to AVQT binary")
     p.add_argument("--vmaf-model", default="",
@@ -5299,7 +5310,7 @@ def main():
         crfs=args.crfs,
         enable_vmaf=not args.no_vmaf,
         enable_psnr=not args.no_psnr,
-        enable_ssim=not args.no_ssim,
+        enable_ssim=args.ssim,
         enable_avqt=args.avqt,
         avqt_path=args.avqt_path,
         ffmpeg_path=ffmpeg_path,
