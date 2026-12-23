@@ -9,6 +9,7 @@ eval_output_*/
 results/
 ladder_output/
 graphs/
+output/
 out/
 
 # Training data (large, generated)
