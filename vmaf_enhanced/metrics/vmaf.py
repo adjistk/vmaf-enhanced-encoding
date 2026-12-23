@@ -326,10 +326,12 @@ def find_vmaf_model(color_meta: dict) -> str:
     Auto-select the best available VMAF model file based on source resolution.
 
     Selection logic:
-      - 4K source (height >= 2160) → prefer vmaf_float_4k_v0.6.1.json
-        (float-precision model calibrated for 4K viewing distance)
-      - HD or below → prefer vmaf_float_v0.6.1.json
-      - Fall back to vmaf_v0.6.1.json (integer arithmetic, compatible with older libvmaf)
+      - 4K source (height >= 2160) → prefer vmaf_4k_v0.6.1.json
+        (model calibrated for 4K viewing distance)
+      - HD or below → prefer vmaf_v0.6.1.json
+        (integer arithmetic: faster and widely available)
+      - Fall back to the float-precision variants when the integer model
+        is not installed
       - Returns "" if nothing is found (FFmpeg uses its built-in default model)
     """
     import glob as _glob
@@ -338,10 +340,10 @@ def find_vmaf_model(color_meta: dict) -> str:
 
     # Candidate filenames in preference order
     candidates = (
-    ["vmaf_float_4k_v0.6.1.json", "vmaf_4k_v0.6.1.json",
-     "vmaf_float_v0.6.1.json", "vmaf_v0.6.1.json"]
+    ["vmaf_4k_v0.6.1.json", "vmaf_float_4k_v0.6.1.json",
+     "vmaf_v0.6.1.json", "vmaf_float_v0.6.1.json"]
     if is_4k else
-    ["vmaf_float_v0.6.1.json", "vmaf_v0.6.1.json"]
+    ["vmaf_v0.6.1.json", "vmaf_float_v0.6.1.json"]
     )
 
     for dir_pattern in _VMAF_MODEL_DIRS:

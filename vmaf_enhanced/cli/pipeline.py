@@ -59,7 +59,7 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
     p.add_argument("--avqt-path", default="avqt", help="Path to AVQT binary")
     p.add_argument("--vmaf-model", default="",
                    help="Path to custom VMAF model .json.  Auto-selected if not set: "
-                        "4K source → vmaf_float_4k_v0.6.1.json, HD → vmaf_float_v0.6.1.json. "
+                        "4K source → vmaf_4k_v0.6.1.json, HD → vmaf_v0.6.1.json. "
                         "Omit to use the auto-detected model or FFmpeg's built-in default.")
     p.add_argument("--pix-fmt", default="",
                    help="Force output pixel format (e.g. 'yuv420p' to downgrade 10-bit HDR "
