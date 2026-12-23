@@ -390,7 +390,7 @@ Oracle 测量的是从母版到交付编码的质量损失。源文件必须是�
 | `--preset` | `medium` | 编码器预设 |
 | `--crfs` | — | CRF 扫描值（覆盖 `--bitrates`） |
 | `--bitrates` | 200–8000 kbps | 码率扫描值 |
-| `--jobs` | 1 | 并行分块扫描数 |
+| `--jobs` | 2 | 并行分块扫描数 |
 | `--vmaf-target` | 93.0 | 最优选择所需的 VMAF 下限 |
 | `--detector` | `ffmpeg` | 场景检测器：`ffmpeg` 或 `pyscenedetect` |
 | `--scene-threshold` | 27.0 | 检测灵敏度 |

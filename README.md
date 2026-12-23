@@ -390,7 +390,7 @@ Ladder generator produces in `--output-dir`:
 | `--preset` | `medium` | Encoder preset |
 | `--crfs` | — | CRF sweep values (overrides `--bitrates`) |
 | `--bitrates` | 200–8000 kbps | Bitrate sweep values |
-| `--jobs` | 1 | Parallel chunk sweeps |
+| `--jobs` | 2 | Parallel chunk sweeps |
 | `--vmaf-target` | 93.0 | VMAF floor for optimal selection |
 | `--detector` | `ffmpeg` | Scene detector: `ffmpeg` or `pyscenedetect` |
 | `--scene-threshold` | 27.0 | Detection sensitivity |

@@ -113,12 +113,13 @@ class EvalConfig:
     ffprobe_path: str = "ffprobe"
     vmaf_model: str = ""           # "" = default model; or full path to .json model
     vmaf_accel: str = "auto"       # "auto", "cuda", "cpu" — VMAF feature extraction backend
-    vmaf_cuda_jobs: int = 1        # max concurrent libvmaf_cuda processes (--jobs gate)
-    hw_encoder_jobs: int = 1       # max concurrent hardware-encoder FFmpeg processes
+    vmaf_cuda_jobs: int = 2        # max concurrent libvmaf_cuda processes (--jobs gate)
+    hw_encoder_jobs: int = 1       # max concurrent hardware-encoder FFmpeg processes (non-NVENC)
+    hw_encoder_sessions: int = 8   # NVENC concurrent encode sessions (one per lane / encode process)
     threads: int = 0               # 0 = auto (per-worker / per-lane budget)
     keep_encoded: bool = False     # keep encoded files after eval
     hw_accel: str = "none"         # "none", "videotoolbox", "nvenc", "qsv", "amf"
-    parallel_jobs: int = 1         # parallel encode+evaluate workers
+    parallel_jobs: int = 2         # parallel encode+evaluate workers
     vmaf_model_auto_done: bool = False  # internal: auto VMAF model probe already attempted
     keyframe_interval: int = 0     # 0 = encoder default; >0 forces -g N (e.g. 48 for 2s@24fps)
     force_pix_fmt: str = ""        # "" = auto (match source bit depth); or e.g. "yuv420p" / "yuv420p10le"
@@ -213,6 +214,7 @@ class DynamicOptimizerConfig:
     detector: str = "ffmpeg"           # "ffmpeg" or "pyscenedetect"
     no_concat: bool = False            # skip final FFmpeg concat step
     encoder_context_duration: float = 2.0  # seconds of pre-roll context for encoder look-ahead (0 = disabled)
+    export_training_data: bool = False  # extract per-chunk features only when training data is requested
     chunk_dir: str = ""                # populated at runtime (output_dir/chunks)
 
 
@@ -574,11 +576,63 @@ def _hw_encoder_gate(hw: str, limit: int):
         return gate
 
 
+class _SessionGate:
+    """Weighted gate counting concurrent hardware-encoder sessions.
+
+    NVENC caps concurrent encode sessions system-wide (11 measured on the dev
+    RTX 4070 SUPER), while a single FFmpeg process can hold several of them:
+    a multi-lane CRF sweep opens one session per lane.  Counting processes
+    would block a 1-session final encode behind a 7-lane sweep even though
+    7 + 1 <= 11 sessions fit.  Requests larger than the capacity wait for the
+    gate to drain and then run alone, so wide sweeps that worked before are
+    not rejected.
+    """
+
+    def __init__(self, capacity: int):
+        self._capacity = max(1, int(capacity))
+        self._used = 0
+        self._cond = threading.Condition()
+
+    @contextlib.contextmanager
+    def acquire(self, sessions: int = 1):
+        n = max(1, int(sessions or 1))
+        with self._cond:
+            if n <= self._capacity:
+                while self._used + n > self._capacity:
+                    self._cond.wait()
+            else:
+                while self._used > 0:
+                    self._cond.wait()
+            self._used += n
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._used -= n
+                self._cond.notify_all()
+
+
+def _hw_encoder_session_gate(hw: str, capacity: int) -> _SessionGate:
+    """Return the process-wide session gate for *hw* (keyed per backend)."""
+    key = ("hw_encoder_sessions", hw)
+    with _CONCURRENCY_GATES_LOCK:
+        gate = _CONCURRENCY_GATES.get(key)
+        if gate is None:
+            gate = _SessionGate(max(1, int(capacity or 1)))
+            _CONCURRENCY_GATES[key] = gate
+        return gate
+
+
 @contextlib.contextmanager
-def _hw_encoder_guard(cfg: "EvalConfig"):
+def _hw_encoder_guard(cfg: "EvalConfig", sessions: int = 1):
     hw = getattr(cfg, "hw_accel", "none") or "none"
     if hw == "none":
         yield
+        return
+    if hw == "nvenc":
+        capacity = max(1, int(getattr(cfg, "hw_encoder_sessions", 8) or 8))
+        with _hw_encoder_session_gate(hw, capacity).acquire(sessions):
+            yield
         return
     limit = max(1, int(getattr(cfg, "hw_encoder_jobs", 1) or 1))
     with _hw_encoder_gate(hw, limit):
@@ -591,11 +645,12 @@ def _run_ffmpeg_guarded(
     *,
     hw_gate: bool = True,
     cuda_gate: bool = False,
+    hw_sessions: int = 1,
 ) -> subprocess.CompletedProcess:
     """Run an FFmpeg command while honoring hardware-encoder / CUDA gates."""
     with contextlib.ExitStack() as stack:
         if hw_gate:
-            stack.enter_context(_hw_encoder_guard(cfg))
+            stack.enter_context(_hw_encoder_guard(cfg, sessions=hw_sessions))
         if cuda_gate:
             limit = max(1, int(getattr(cfg, "vmaf_cuda_jobs", 1) or 1))
             stack.enter_context(_cuda_vmaf_gate(limit))
@@ -981,7 +1036,7 @@ def encode_multilane(
         ", ".join(l.label for l in lanes),
         os.path.dirname(lanes[0].output_path),
     )
-    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True)
+    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True, hw_sessions=n)
 
     outcomes = {}
     if result.returncode != 0:
@@ -1282,7 +1337,7 @@ def encode_multilane_with_vmaf(
         log_prefix, n, ", ".join(l.label for l in lanes),
     )
 
-    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True, cuda_gate=use_cuda)
+    result = _run_ffmpeg_guarded(cmd, cfg, hw_gate=True, cuda_gate=use_cuda, hw_sessions=n)
 
     # ── Parse results ─────────────────────────────────────────────────────────
     outcomes = {}
@@ -2144,34 +2199,6 @@ def probe_frame_count(cfg: EvalConfig, path: str) -> int:
         return 0
 
 
-def probe_presented_frame_count(cfg: EvalConfig, path: str) -> int:
-    """
-    Return the number of *presented* (decoded) video frames by actually decoding
-    the stream.  This is authoritative for files where nb_frames in the container
-    header is misleading — most notably HEVC, which stores buffered/delay frames
-    in the container count but does not display them.
-
-    Uses ffprobe -count_frames, which decodes every frame and tallies them.
-    Slower than a header read (~2–5 s for a 1-minute clip) but the only reliable
-    way to get the count that matches the presentation timeline.
-
-    Falls back to 0 on any error so callers can use cheaper methods instead.
-    """
-    cmd = [
-        cfg.ffprobe_path, "-v", "quiet",
-        "-count_frames",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=nb_read_frames",
-        "-of", "csv=p=0",
-        path,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    try:
-        return int(result.stdout.strip())
-    except ValueError:
-        return 0
-
-
 def probe_color_metadata(cfg: EvalConfig, path: str = "") -> dict:
     """
     Probe color-space and HDR10 metadata from the video file.
@@ -2212,11 +2239,13 @@ def probe_color_metadata(cfg: EvalConfig, path: str = "") -> dict:
     r1 = subprocess.run(
         [cfg.ffprobe_path, "-v", "quiet",
          "-select_streams", "v:0",
-         "-show_streams", "-print_format", "json", target],
+         "-show_streams", "-show_format", "-print_format", "json", target],
         capture_output=True, text=True,
     )
     try:
-        stream = json.loads(r1.stdout).get("streams", [{}])[0]
+        probe_data = json.loads(r1.stdout)
+        stream = probe_data.get("streams", [{}])[0]
+        fmt = probe_data.get("format", {})
         meta["pix_fmt"]        = stream.get("pix_fmt") or ""
         meta["width"]          = int(stream.get("width") or 0)
         meta["height"]         = int(stream.get("height") or 0)
@@ -2246,40 +2275,35 @@ def probe_color_metadata(cfg: EvalConfig, path: str = "") -> dict:
         except (ValueError, ZeroDivisionError):
             meta["fps"] = 0.0
 
-        # total_frames: full decode (probe_presented_frame_count) is authoritative
-        # for HEVC because nb_frames includes encoder-delay frames that never
-        # appear on the display timeline.  For other codecs prefer cheap header
-        # metadata and only fall back to decoding when that is unavailable.
-        codec_name = (meta["source_codec"] or "").lower()
-        presented = 0
-        if codec_name in ("hevc", "h265") or not stream.get("nb_frames"):
-            presented = probe_presented_frame_count(cfg, target)
-
+        # total_frames: cheap header-based estimate only — never full-decode the
+        # source with ffprobe -count_frames here.  When PySceneDetect is used,
+        # detect_boundaries_pyscenedetect() overwrites this with the exact frame
+        # count observed during its full decode pass.
         total_frames = 0
-        if presented > 0:
-            total_frames = presented
-            log.debug("total_frames from decoded frame count: %d", presented)
-        else:
-            try:
-                if meta["fps"] > 0:
-                    total_frames = int(round(float(stream["duration"]) * meta["fps"]))
-                    if total_frames > 0:
-                        log.debug("total_frames from duration×fps: %d", total_frames)
-            except (KeyError, TypeError, ValueError, ZeroDivisionError):
-                pass
-            if total_frames <= 0:
+        try:
+            nbf = int(stream.get("nb_frames") or 0)
+            if nbf > 0:
+                total_frames = nbf
+                log.debug("total_frames from container nb_frames: %d", total_frames)
+        except (TypeError, ValueError):
+            pass
+        if total_frames <= 0 and meta["fps"] > 0:
+            duration_s = 0.0
+            for raw_duration in (stream.get("duration"), fmt.get("duration")):
                 try:
-                    nbf = int(stream.get("nb_frames") or 0)
-                    if nbf > 0:
-                        total_frames = nbf
-                        log.debug("total_frames from container nb_frames: %d", total_frames)
+                    duration_s = float(raw_duration or 0)
                 except (TypeError, ValueError):
-                    pass
-            if total_frames <= 0:
-                presented = probe_presented_frame_count(cfg, target)
-                if presented > 0:
-                    total_frames = presented
-                    log.debug("total_frames from decoded frame count: %d", presented)
+                    duration_s = 0.0
+                if duration_s > 0:
+                    break
+            if duration_s > 0:
+                total_frames = int(round(duration_s * meta["fps"]))
+                if total_frames > 0:
+                    log.debug("total_frames from duration×fps: %d", total_frames)
+        if total_frames <= 0:
+            total_frames = probe_frame_count(cfg, target)
+            if total_frames > 0:
+                log.debug("total_frames from packet count: %d", total_frames)
 
         if total_frames > 0:
             meta["total_frames"] = total_frames
@@ -2588,7 +2612,16 @@ def detect_boundaries_pyscenedetect(cfg: EvalConfig, do_cfg: DynamicOptimizerCon
     video = open_video(cfg.reference)
     manager = SceneManager()
     manager.add_detector(ContentDetector(threshold=do_cfg.scene_threshold))
-    manager.detect_scenes(video)
+    frames_processed = manager.detect_scenes(video)
+    if frames_processed > 0:
+        meta = cfg.color_meta if isinstance(cfg.color_meta, dict) else {}
+        estimated = meta.get("total_frames", 0)
+        meta["total_frames"] = int(frames_processed)
+        cfg.color_meta = meta
+        log.info(
+            "  Decoded %d frames (PySceneDetect pass; replaces probe estimate %s)",
+            frames_processed, estimated if estimated else "n/a",
+        )
     scenes = manager.get_scene_list()
     # Each scene is (start_tc, end_tc); FrameTimecode.get_frames() is the exact integer frame index.
     boundaries = [s[0].get_frames() for s in scenes[1:]]
@@ -3207,11 +3240,31 @@ def _process_chunk(
              chunk.index, chunk.start_frame, chunk.end_frame - 1,
              chunk.start_time, chunk.end_time, chunk.frame_count)
 
+    # Feature extraction is only needed when oracle training records are going
+    # to be exported; skip those two CPU passes otherwise to avoid contention.
+    features_holder: dict = {}
+
+    def _extract_features_worker() -> None:
+        try:
+            features_holder["features"] = extract_shot_features(chunk, cfg)
+        except Exception:
+            log.exception("[Chunk %04d] Feature extraction failed", chunk.index)
+
+    features_thread = None
+    if do_cfg.export_training_data:
+        features_thread = threading.Thread(
+            target=_extract_features_worker, daemon=True,
+            name=f"chunk-features-{chunk.index:04d}",
+        )
+        features_thread.start()
+
     # Extract approximate stream-copy reference for quality sweep.
     # Boundary drift here is fine — sweep CRF selection is a relative comparison.
     if not split_chunk(cfg, chunk.start_time, chunk.end_time, sweep_ref):
         log.error("[Chunk %04d] Sweep reference extraction failed; skipping chunk.",
                   chunk.index)
+        if features_thread is not None:
+            features_thread.join()
         _safe_remove(sweep_ref)
         return ChunkOptimResult(chunk=chunk, final_encoded_path="", bitrate_kbps=0.0)
 
@@ -3230,10 +3283,13 @@ def _process_chunk(
     chunk_cfg.hdr_vmaf_normalise_locked = True   # prevent re-probe from clearing it
     chunk_cfg.color_meta                = cfg.color_meta  # reuse parent probe result
 
-    # Feature extraction for learned controller training (no encode required)
-    features = extract_shot_features(chunk, cfg)
-
+    # Feature extraction overlaps the sweep; join before using the result.
     sweep = run_pipeline(chunk_cfg)
+    if features_thread is not None:
+        features_thread.join()
+    features = features_holder.get("features") or (
+        {"chunk_index": chunk.index} if do_cfg.export_training_data else {}
+    )
     optimal = select_optimal(sweep, do_cfg)
 
     if optimal:
@@ -4838,6 +4894,7 @@ def write_run_manifest(
         "preset":            cfg.preset,
         "hw_accel":          cfg.hw_accel,
         "hw_encoder_jobs":   cfg.hw_encoder_jobs,
+        "hw_encoder_sessions": cfg.hw_encoder_sessions,
         "parallel_jobs":     cfg.parallel_jobs,
         "threads":           cfg.threads,
         "vmaf_model":        cfg.vmaf_model or "FFmpeg built-in default",
@@ -5216,11 +5273,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "libvmaf_cuda and source height >= 1080), cuda, or cpu. "
                         "HDR VMAF normalisation uses CPU-only zscale and always "
                         "forces the CPU backend.")
-    p.add_argument("--vmaf-cuda-jobs", type=int, default=1, metavar="N",
-                   help="Max concurrent libvmaf_cuda measurement processes (default 1; "
+    p.add_argument("--vmaf-cuda-jobs", type=int, default=2, metavar="N",
+                   help="Max concurrent libvmaf_cuda measurement processes (default 2; "
                         "counts FFmpeg processes, not lanes within a process). "
-                        "Raise to allow more GPU concurrency with --jobs, at the risk "
-                        "of VRAM contention.")
+                        "2 lets a chunk's final measurement overlap the next chunk's "
+                        "sweep; raise with --jobs at the risk of VRAM contention.")
     p.add_argument("--keep-encoded", action="store_true",
                    help="Keep encoded video files after evaluation")
     p.add_argument("--linear-scale", action="store_true",
@@ -5232,9 +5289,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="GPU/hardware acceleration backend (videotoolbox=Apple, nvenc=NVIDIA, qsv=Intel, amf=AMD). "
                         "Combinations unsupported by the chosen codec are rejected at startup.")
     p.add_argument("--hw-encoder-jobs", type=int, default=1, metavar="N",
-                   help="Max concurrent hardware-encoder FFmpeg processes (default 1). "
-                        "Hardware encoders have per-GPU session limits; raise carefully.")
-    p.add_argument("--jobs", type=int, default=1,
+                   help="Max concurrent hardware-encoder FFmpeg processes for non-NVENC "
+                        "backends (default 1). NVENC uses --hw-encoder-sessions instead.")
+    p.add_argument("--hw-encoder-sessions", type=int, default=8, metavar="N",
+                   help="Max concurrent NVENC encode sessions system-wide (default 8). "
+                        "One multi-lane sweep opens one session per lane, so 8 lets a "
+                        "7-lane sweep overlap with a 1-session final encode.")
+    p.add_argument("--jobs", type=int, default=2,
                    help="Parallel chunk workers (dynamic optimizer / learned controller). "
                         "Ignored in standard single-sweep mode.")
     p.add_argument("--keyframe-interval", type=int, default=0, metavar="FRAMES",
@@ -5319,6 +5380,7 @@ def main():
         vmaf_accel=args.vmaf_accel,
         vmaf_cuda_jobs=args.vmaf_cuda_jobs,
         hw_encoder_jobs=args.hw_encoder_jobs,
+        hw_encoder_sessions=args.hw_encoder_sessions,
         keep_encoded=args.keep_encoded,
         threads=args.threads,
         hw_accel=args.hw_accel,
@@ -5400,6 +5462,7 @@ def main():
             detector=args.detector,
             no_concat=args.no_concat,
             encoder_context_duration=args.encoder_context,
+            export_training_data=bool(args.export_training_data),
         )
 
     # ── Learned Controller mode (predict — no full CRF sweep) ─────────────────
@@ -5489,11 +5552,12 @@ def main():
 
     # ── Standard pipeline mode ────────────────────────────────────────────────
     if cfg.parallel_jobs > 1:
-        log.warning(
-            "--jobs=%d has no effect in standard mode (single multi-lane sweep); "
-            "use --dynamic-optimizer or --model-path for parallel chunk workers.",
-            cfg.parallel_jobs,
-        )
+        if args.jobs != 2:
+            log.warning(
+                "--jobs=%d has no effect in standard mode (single multi-lane sweep); "
+                "use --dynamic-optimizer or --model-path for parallel chunk workers.",
+                cfg.parallel_jobs,
+            )
         cfg.parallel_jobs = 1
     results = run_pipeline(cfg)
 
