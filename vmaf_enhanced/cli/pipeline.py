@@ -90,11 +90,11 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                         "libvmaf_cuda and source height >= 1080), cuda, or cpu. "
                         "HDR VMAF normalisation uses CPU-only zscale and always "
                         "forces the CPU backend.")
-    p.add_argument("--vmaf-cuda-jobs", type=int, default=2, metavar="N",
-                   help="Max concurrent libvmaf_cuda measurement processes (default 2; "
+    p.add_argument("--vmaf-cuda-jobs", type=int, default=4, metavar="N",
+                   help="Max concurrent libvmaf_cuda measurement processes (default 4; "
                         "counts FFmpeg processes, not lanes within a process). "
-                        "2 lets a chunk's final measurement overlap the next chunk's "
-                        "sweep; raise with --jobs at the risk of VRAM contention.")
+                        "4 lets up to four chunk-final measurements run in parallel "
+                        "while staying within sweep-phase VRAM; raise only if VRAM permits.")
     p.add_argument("--keep-encoded", action="store_true",
                    help="Keep encoded video files after evaluation")
     p.add_argument("--linear-scale", action="store_true",

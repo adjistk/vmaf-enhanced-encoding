@@ -48,7 +48,7 @@ class EvalConfig:
     ffprobe_path: str = "ffprobe"
     vmaf_model: str = ""           # "" = default model; or full path to .json model
     vmaf_accel: str = "auto"       # "auto", "cuda", "cpu" — VMAF feature extraction backend
-    vmaf_cuda_jobs: int = 2        # max concurrent libvmaf_cuda processes (--jobs gate)
+    vmaf_cuda_jobs: int = 4        # max concurrent libvmaf_cuda processes (--jobs gate)
     hw_encoder_jobs: int = 1       # max concurrent hardware-encoder FFmpeg processes (non-NVENC)
     hw_encoder_sessions: int = 8   # NVENC concurrent encode sessions (one per lane / encode process)
     threads: int = 0               # 0 = auto (per-worker / per-lane budget)

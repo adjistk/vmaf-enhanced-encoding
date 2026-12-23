@@ -95,9 +95,9 @@ def _process_chunk(
     # Final encode always reads from original source — frame-exact output
     final_path = encode_chunk_final(chunk, optimal, cfg, do_cfg)
 
-    # Feature extraction and final quality measurement are handled after the
-    # chunk worker slot is released (see _post_process_chunks) so the next
-    # chunk's sweep can start immediately.
+    # Feature extraction and final quality measurement are submitted to the
+    # post-process pool as soon as this chunk returns, so the chunk worker slot
+    # is released immediately for the next chunk's sweep.
     if not final_path or not os.path.exists(final_path):
         log.error("[Chunk %04d] Final encode failed; skipping metrics for this chunk.",
                   chunk.index)
@@ -124,10 +124,27 @@ def _process_chunk(
     )
 
 
+def _post_process_thread_budget(cfg: EvalConfig, chunk_count: int) -> int:
+    """Per-process thread budget for parallel final-VMAF measurements.
+
+    Concurrency is bounded by the post-process worker count (chunks / cpu_count)
+    and, when CUDA VMAF is active, by the --vmaf-cuda-jobs process gate.  Cores
+    are divided across that effective concurrency; run_ffmpeg_metrics() then
+    splits the budget decode-first so the two input decoders get the threads.
+    """
+    cpus = max(1, os.cpu_count() or 1)
+    workers = min(max(1, int(chunk_count)), cpus)
+    concurrent = workers
+    if cfg.enable_vmaf and use_vmaf_cuda(cfg):
+        concurrent = min(concurrent, max(1, int(getattr(cfg, "vmaf_cuda_jobs", 1) or 1)))
+    return max(1, cpus // max(1, concurrent))
+
+
 def _post_process_chunk(
     cr: ChunkOptimResult,
     cfg: EvalConfig,
     do_cfg: DynamicOptimizerConfig,
+    thread_budget: int = 1,
 ) -> None:
     """Extract training features and measure final chunk quality.
 
@@ -163,7 +180,7 @@ def _post_process_chunk(
             cfg, cr.final_encoded_path, vmaf_json,
             reference_override=cfg.reference,
             ref_frame_range=(chunk.start_frame, chunk.end_frame),
-            thread_budget=1,
+            thread_budget=thread_budget,
         )
         cr.vmaf = final_metrics.get("vmaf")
         cr.psnr = final_metrics.get("psnr")
@@ -171,30 +188,10 @@ def _post_process_chunk(
         log.exception("[Chunk %04d] Final quality measurement failed", chunk.index)
 
 
-def _post_process_chunks(
-    cfg: EvalConfig,
-    do_cfg: DynamicOptimizerConfig,
-    chunk_results: list,
-) -> None:
-    """Run feature extraction + final VMAF per chunk in parallel after sweeps."""
-    if not chunk_results:
-        return
-    workers = min(len(chunk_results), max(1, os.cpu_count() or 1))
-    log.info(
-        "Post-processing %d chunks (features + final VMAF, %d parallel workers) …",
-        len(chunk_results), workers,
-    )
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="post-chunk") as executor:
-        futures = {
-            executor.submit(_post_process_chunk, cr, cfg, do_cfg): cr
-            for cr in chunk_results
-        }
-        for future in as_completed(futures):
-            cr = futures[future]
-            try:
-                future.result()
-            except Exception:
-                log.exception("[Chunk %04d] Post-processing failed", cr.chunk.index)
+def _post_process_plan(cfg: EvalConfig, chunk_count: int) -> tuple[int, int]:
+    """Return (worker_count, per-process thread budget) for post-processing."""
+    workers = min(max(1, int(chunk_count)), max(1, os.cpu_count() or 1))
+    return workers, _post_process_thread_budget(cfg, chunk_count)
 
 
 def run_dynamic_optimizer(
@@ -248,13 +245,27 @@ def run_dynamic_optimizer(
 
     # ── 3. Parallel per-chunk sweep + final encode ────────────────────────────
     # Each chunk's encode sweep and VMAF measurement are independent.
-    # Aggregation happens after all futures complete — no reconstruction step needed.
+    # Longest chunks are submitted first (LPT order) so the tail of the run is
+    # a short chunk instead of a long sweep + final encode.
+    # Post-processing (features + final VMAF) is submitted as each chunk
+    # finishes instead of after all sweeps, so it overlaps the remaining sweeps;
+    # cuda_vmaf_jobs bounds the extra GPU measurement concurrency.
+    ordered_chunks = sorted(chunks, key=lambda c: c.frame_count, reverse=True)
+    post_workers, post_budget = _post_process_plan(cfg, len(ordered_chunks))
+    log.info(
+        "Post-processing %d chunks as they complete (features + final VMAF, "
+        "%d parallel workers, thread budget %d/process) …",
+        len(ordered_chunks), post_workers, post_budget,
+    )
     chunk_results: list[ChunkOptimResult] = []
-    with ThreadPoolExecutor(max_workers=max(1, cfg.parallel_jobs)) as executor:
+    with ThreadPoolExecutor(max_workers=max(1, cfg.parallel_jobs)) as executor, \
+            ThreadPoolExecutor(max_workers=post_workers,
+                               thread_name_prefix="post-chunk") as post_executor:
         futures = {
             executor.submit(_process_chunk, chunk, cfg, do_cfg): chunk
-            for chunk in chunks
+            for chunk in ordered_chunks
         }
+        post_futures = {}
         for future in as_completed(futures):
             failed_chunk = futures[future]
             try:
@@ -270,11 +281,19 @@ def run_dynamic_optimizer(
                 )
             if cr is not None:
                 chunk_results.append(cr)
+                post_futures[post_executor.submit(
+                    _post_process_chunk, cr, cfg, do_cfg, post_budget
+                )] = cr
+
+        # ── 3b. Drain post-processing tasks (pool closes after these finish) ──
+        for future in as_completed(post_futures):
+            cr = post_futures[future]
+            try:
+                future.result()
+            except Exception:
+                log.exception("[Chunk %04d] Post-processing failed", cr.chunk.index)
 
     chunk_results.sort(key=lambda cr: cr.chunk.index)
-
-    # ── 3b. Post-process: features + final VMAF outside sweep worker slots ────
-    _post_process_chunks(cfg, do_cfg, chunk_results)
 
     # ── 4. Aggregate metrics (frame-count weighted) ───────────────────────────
     agg = aggregate_metrics_do(chunk_results)

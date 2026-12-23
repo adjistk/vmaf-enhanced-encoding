@@ -85,7 +85,9 @@ def run_ffmpeg_metrics(
     thread_budget      : optional per-process thread budget. Used when several
                          lane measurements run as parallel processes, so each
                          process takes its share of the cores instead of
-                         applying the whole per-worker budget.
+                         applying the whole per-worker budget.  The budget is
+                         split decode-first: ~half per input decoder, the
+                         remainder to the filter graph.
     align_frame_index  : when True (and ref_frame_range is not set), synthesise
                          frame-index timestamps on both branches so framesync
                          pairs distorted frame i with reference frame i.  Needed
@@ -240,7 +242,11 @@ def run_ffmpeg_metrics(
 
     if thread_budget is not None:
         budget = max(1, int(thread_budget))
-        dec_threads = max(1, budget // 4)
+        # Decode-priority split: the two input decoders dominate wall time for
+        # final-chunk measurement (trim/format/hwupload are light), so most of
+        # the budget goes to decode threads.  budget == 1 stays 1/1/1, keeping
+        # the CPU-VMAF lane pool (one process per core) unchanged.
+        dec_threads = max(1, (budget + 1) // 2)
         filt_threads = max(1, budget - 2 * dec_threads)
     else:
         total_threads = thread_total(cfg)

@@ -86,8 +86,33 @@ def encode_chunk_final(
         cfg, 1, hw_encoder=is_hw_encoder(encoder)
     )
 
-    def _encode_cmd(seek_time: float, duration: float) -> list[str]:
-        """Shared FFmpeg encode command fragment (no keyframe / frame-count flags)."""
+    fps_num = int((cfg.color_meta or {}).get("fps_num") or 0)
+    fps_den = int((cfg.color_meta or {}).get("fps_den") or 1)
+
+    def _seek_time(frame_index: int) -> float:
+        """Input-side seek time for a frame index, pulled back slightly.
+
+        Accurate seek emits the first frame with pts >= ss.  Rounding the
+        frame-aligned timestamp to 6 decimals (or the source container's ms
+        timebase) can put the frame's PTS below the computed time, silently
+        dropping the first frame of the window; a 1 ms pull-back guarantees the
+        intended first frame is always included.
+        """
+        if frame_index <= 0:
+            return 0.0
+        exact = (
+            frame_index * fps_den / fps_num if fps_num > 0
+            else frame_index / chunk.fps
+        )
+        return round(max(0.0, exact - 0.001), 6)
+
+    def _encode_cmd(seek_time: float, frame_limit: int) -> list[str]:
+        """Shared FFmpeg encode command fragment.
+
+        The window is bounded by an exact frame count (-frames:v) instead of
+        -t duration: timestamp rounding at the frame boundary used to shorten
+        the context encode by one frame and trigger a no-preroll re-encode.
+        """
         cmd = [cfg.ffmpeg_path, "-y"]
         if filt_threads:
             cmd += ["-filter_threads", str(filt_threads)]
@@ -96,7 +121,7 @@ def encode_chunk_final(
             cmd += ["-threads", str(dec_threads)]
         cmd += ["-ss", str(seek_time),
                 "-i", cfg.reference,
-                "-t", str(duration),
+                "-frames:v", str(frame_limit),
                 "-c:v", encoder, "-an"]
         cmd += container_tag_flags(cfg.codec, encoder)
         cmd += quality_flags(cfg.codec, hw, crf_val, br_val)
@@ -126,7 +151,6 @@ def encode_chunk_final(
         # occupies exactly fps_den ticks with no rounding.  For 59.94 fps
         # (60000/1001) this avoids the ~1 ms/frame drift that occurs when
         # libx264's default 12800 Hz timescale rounds 1001/60000 s per frame.
-        fps_num = (cfg.color_meta or {}).get("fps_num", 0)
         if fps_num > 0 and out_path.lower().endswith(".mp4"):
             cmd += ["-video_track_timescale", str(fps_num)]
         return cmd
@@ -139,13 +163,15 @@ def encode_chunk_final(
     # frame so the flag is redundant and avoids dealing with the expr: syntax
     # for the trivial frame-0 case.
     _no_preroll_tail = [
-        "-frames:v", str(chunk.frame_count), # hard frame-count stop
         "-avoid_negative_ts", "make_zero",   # reset PTS for concat demuxer
     ]
 
     def _encode_no_preroll() -> str:
         """Frame-exact cold-start encode (primary or fallback path)."""
-        cmd_np = _encode_cmd(chunk.start_time, chunk.duration) + _no_preroll_tail + [out_path]
+        cmd_np = (
+            _encode_cmd(_seek_time(chunk.start_frame), chunk.frame_count)
+            + _no_preroll_tail + [out_path]
+        )
         log.info("[Chunk %04d] No-preroll encode: %d frames from %.3fs",
                  chunk.index, chunk.frame_count, chunk.start_time)
         res = run_ffmpeg_guarded(cmd_np, cfg, hw_gate=True)
@@ -160,9 +186,9 @@ def encode_chunk_final(
 
     # ── Context path ───────────────────────────────────────────────────────────
     temp_path = out_path + "_ctx.mp4"
-    ctx_duration = chunk.end_time - chunk.context_start_time
+    ctx_frames = chunk.end_frame - chunk.context_start_frame
 
-    cmd = _encode_cmd(chunk.context_start_time, ctx_duration)
+    cmd = _encode_cmd(_seek_time(chunk.context_start_frame), ctx_frames)
     # Force IDR at the logical chunk start (integer frame count from the start
     # of the temp output).  Because context_start_frame is keyframe-aligned, the
     # decoder lands exactly there on the input-side seek, so preroll_frames is
@@ -207,14 +233,15 @@ def encode_chunk_final(
     #
     # -ss matched_kf + half a frame → floor keyframe seek selects the verified
     #   forced IDR, never the preceding keyframe despite timestamp rounding.
-    # -t chunk.duration             → timestamp-based upper bound (belt).
-    # -frames:v frame_count         → frame-count hard stop (suspenders).
+    # -frames:v frame_count         → authoritative frame-count stop.  No -t:
+    #   the half-frame seek offset consumed part of the timestamp window and
+    #   -t chunk.duration then ended the input one frame early (1238/1239),
+    #   triggering a full no-preroll re-encode fallback.
     # -avoid_negative_ts make_zero  → resets PTS to 0 for clean concat input.
     trim_ss = matched_kf + 0.5 / chunk.fps
     trim_cmd = [
         cfg.ffmpeg_path, "-y",
         "-ss", str(trim_ss),
-        "-t", str(chunk.duration),
         "-i", temp_path,
         "-c", "copy",
         "-frames:v", str(chunk.frame_count),
