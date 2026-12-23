@@ -35,10 +35,10 @@ __pycache__/
 
 # macOS
 .DS_Store
-.obsidian/
 
 # IDE / tooling
 .trae/
+.obsidian/
 
 # Debug / scratch scripts
 debug.py
