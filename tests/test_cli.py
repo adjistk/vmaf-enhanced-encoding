@@ -6,6 +6,7 @@ import sys
 import unittest
 
 from vmaf_enhanced.cli import ladder, pipeline, plot_rd
+from vmaf_enhanced.ffmpeg.resources import default_hw_encoder_jobs
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -22,8 +23,17 @@ class CliParserTest(unittest.TestCase):
         self.assertEqual(args.vmaf_accel, "auto")
         self.assertEqual(args.jobs, 2)
         self.assertEqual(args.hw_accel, "none")
+        self.assertIsNone(args.hw_encoder_jobs)
         self.assertFalse(args.dynamic_optimizer)
         self.assertFalse(args.validate)
+
+    def test_hw_encoder_jobs_defaults_by_backend(self):
+        for hw in ("videotoolbox", "none", "nvenc", "qsv", "amf", ""):
+            self.assertEqual(default_hw_encoder_jobs(hw), 1)
+        args = pipeline.build_parser().parse_args([
+            "input.mp4", "--hw-encoder-jobs", "3",
+        ])
+        self.assertEqual(args.hw_encoder_jobs, 3)
 
     def test_pipeline_mode_flags(self):
         args = pipeline.build_parser().parse_args([
@@ -48,6 +58,7 @@ class CliParserTest(unittest.TestCase):
         self.assertEqual(args.detector, "pyscenedetect")
         self.assertEqual(args.jobs, 1)
         self.assertEqual(args.hw_accel, "none")
+        self.assertIsNone(args.hw_encoder_jobs)
 
     def test_plot_rd_defaults(self):
         args = plot_rd.build_parser().parse_args(["results.csv"])

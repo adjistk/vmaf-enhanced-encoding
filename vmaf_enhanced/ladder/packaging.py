@@ -9,6 +9,7 @@ from ..models import DynamicOptimizerConfig, EvalConfig
 from ..encoding.multilane import LaneSpec, encode_multilane_with_vmaf
 from ..encoding.options import validate_hw_accel_support
 from ..ffmpeg.probe import probe_bitrate, probe_color_metadata
+from ..ffmpeg.resources import default_hw_encoder_jobs
 from ..metrics.runner import auto_configure_metrics
 from ..source.chunks import prepare_chunks
 from ..utils.fs import safe_remove
@@ -195,7 +196,11 @@ def encode_ladder_renditions(
     cfg.preset       = args.preset
     cfg.vmaf_accel   = getattr(args, "vmaf_accel", "auto")
     cfg.hw_accel     = getattr(args, "hw_accel", "none") or "none"
-    cfg.hw_encoder_jobs = max(1, int(getattr(args, "hw_encoder_jobs", 1) or 1))
+    hw_encoder_jobs = getattr(args, "hw_encoder_jobs", None)
+    cfg.hw_encoder_jobs = (
+        max(1, int(hw_encoder_jobs)) if hw_encoder_jobs is not None
+        else default_hw_encoder_jobs(cfg.hw_accel)
+    )
     cfg.vmaf_cuda_jobs  = max(1, int(getattr(args, "vmaf_cuda_jobs", 1) or 1))
     cfg.parallel_jobs = max(1, int(getattr(args, "jobs", 1) or 1))
     validate_hw_accel_support(cfg.codec, cfg.hw_accel)

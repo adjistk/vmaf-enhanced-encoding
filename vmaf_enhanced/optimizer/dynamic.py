@@ -3,7 +3,6 @@
 import copy
 import logging
 import os
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..models import (
@@ -60,31 +59,11 @@ def _process_chunk(
              chunk.index, chunk.start_frame, chunk.end_frame - 1,
              chunk.start_time, chunk.end_time, chunk.frame_count)
 
-    # Feature extraction is only needed when oracle training records are going
-    # to be exported; skip those two CPU passes otherwise to avoid contention.
-    features_holder: dict = {}
-
-    def _extract_features_worker() -> None:
-        try:
-            features_holder["features"] = extract_shot_features(chunk, cfg)
-        except Exception:
-            log.exception("[Chunk %04d] Feature extraction failed", chunk.index)
-
-    features_thread = None
-    if do_cfg.export_training_data:
-        features_thread = threading.Thread(
-            target=_extract_features_worker, daemon=True,
-            name=f"chunk-features-{chunk.index:04d}",
-        )
-        features_thread.start()
-
     # Extract approximate stream-copy reference for quality sweep.
     # Boundary drift here is fine — sweep CRF selection is a relative comparison.
     if not split_chunk(cfg, chunk.start_time, chunk.end_time, sweep_ref):
         log.error("[Chunk %04d] Sweep reference extraction failed; skipping chunk.",
                   chunk.index)
-        if features_thread is not None:
-            features_thread.join()
         safe_remove(sweep_ref)
         return ChunkOptimResult(chunk=chunk, final_encoded_path="", bitrate_kbps=0.0)
 
@@ -103,13 +82,8 @@ def _process_chunk(
     chunk_cfg.hdr_vmaf_normalise_locked = True   # prevent re-probe from clearing it
     chunk_cfg.color_meta                = cfg.color_meta  # reuse parent probe result
 
-    # Feature extraction overlaps the sweep; join before using the result.
     sweep = run_pipeline(chunk_cfg)
-    if features_thread is not None:
-        features_thread.join()
-    features = features_holder.get("features") or (
-        {"chunk_index": chunk.index} if do_cfg.export_training_data else {}
-    )
+
     optimal = select_optimal(sweep, do_cfg)
 
     if optimal:
@@ -121,6 +95,9 @@ def _process_chunk(
     # Final encode always reads from original source — frame-exact output
     final_path = encode_chunk_final(chunk, optimal, cfg, do_cfg)
 
+    # Feature extraction and final quality measurement are handled after the
+    # chunk worker slot is released (see _post_process_chunks) so the next
+    # chunk's sweep can start immediately.
     if not final_path or not os.path.exists(final_path):
         log.error("[Chunk %04d] Final encode failed; skipping metrics for this chunk.",
                   chunk.index)
@@ -133,21 +110,6 @@ def _process_chunk(
             vmaf=None,
             psnr=None,
             bitrate_kbps=0.0,
-            features=features,
-        )
-
-    # Quality measurement: compare the frame-exact final encode against the
-    # matching frame range decoded from the original source.  chunk_cfg.reference
-    # is the keyframe-snapped stream-copy sweep ref (starts earlier than the
-    # logical chunk boundary), so it cannot be used as the final-quality
-    # reference — ref_frame_range aligns the original source frame-exactly.
-    vmaf_json = os.path.join(do_cfg.chunk_dir, f"chunk_{chunk.index:04d}_final_vmaf.json")
-    final_metrics: dict = {}
-    if cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim:
-        final_metrics = run_ffmpeg_metrics(
-            chunk_cfg, final_path, vmaf_json,
-            reference_override=cfg.reference,
-            ref_frame_range=(chunk.start_frame, chunk.end_frame),
         )
 
     # Clean up temporary sweep reference (final encode no longer needs it)
@@ -158,11 +120,81 @@ def _process_chunk(
         sweep_results=sweep,
         optimal=optimal,
         final_encoded_path=final_path,
-        vmaf=final_metrics.get("vmaf"),
-        psnr=final_metrics.get("psnr"),
         bitrate_kbps=probe_bitrate(cfg, final_path),
-        features=features,
     )
+
+
+def _post_process_chunk(
+    cr: ChunkOptimResult,
+    cfg: EvalConfig,
+    do_cfg: DynamicOptimizerConfig,
+) -> None:
+    """Extract training features and measure final chunk quality.
+
+    Runs outside the sweep worker slot: all sweeps/final encodes have already
+    completed, so each chunk gets its own parallel measurement process instead
+    of delaying the next chunk's sweep.
+    """
+    chunk = cr.chunk
+
+    # Feature extraction is only needed when oracle training records are being
+    # exported.  Always use the exact logical chunk window from the original
+    # source, matching learned-controller / ladder inference; reusing the
+    # approximate sweep reference would include keyframe pre-roll from the
+    # previous shot and bias training features.
+    if do_cfg.export_training_data and (cr.final_encoded_path or cr.sweep_results):
+        try:
+            cr.features = extract_shot_features(chunk, cfg)
+        except Exception:
+            log.exception("[Chunk %04d] Feature extraction failed", chunk.index)
+            cr.features = {"chunk_index": chunk.index}
+
+    if not cr.final_encoded_path or not os.path.exists(cr.final_encoded_path):
+        return
+    if not (cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim):
+        return
+
+    # Compare the frame-exact final encode against the matching frame range
+    # decoded from the original source (ref_frame_range aligns frame-exactly;
+    # the stream-copy sweep reference starts at an earlier keyframe).
+    vmaf_json = os.path.join(do_cfg.chunk_dir, f"chunk_{chunk.index:04d}_final_vmaf.json")
+    try:
+        final_metrics = run_ffmpeg_metrics(
+            cfg, cr.final_encoded_path, vmaf_json,
+            reference_override=cfg.reference,
+            ref_frame_range=(chunk.start_frame, chunk.end_frame),
+            thread_budget=1,
+        )
+        cr.vmaf = final_metrics.get("vmaf")
+        cr.psnr = final_metrics.get("psnr")
+    except Exception:
+        log.exception("[Chunk %04d] Final quality measurement failed", chunk.index)
+
+
+def _post_process_chunks(
+    cfg: EvalConfig,
+    do_cfg: DynamicOptimizerConfig,
+    chunk_results: list,
+) -> None:
+    """Run feature extraction + final VMAF per chunk in parallel after sweeps."""
+    if not chunk_results:
+        return
+    workers = min(len(chunk_results), max(1, os.cpu_count() or 1))
+    log.info(
+        "Post-processing %d chunks (features + final VMAF, %d parallel workers) …",
+        len(chunk_results), workers,
+    )
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="post-chunk") as executor:
+        futures = {
+            executor.submit(_post_process_chunk, cr, cfg, do_cfg): cr
+            for cr in chunk_results
+        }
+        for future in as_completed(futures):
+            cr = futures[future]
+            try:
+                future.result()
+            except Exception:
+                log.exception("[Chunk %04d] Post-processing failed", cr.chunk.index)
 
 
 def run_dynamic_optimizer(
@@ -240,6 +272,9 @@ def run_dynamic_optimizer(
                 chunk_results.append(cr)
 
     chunk_results.sort(key=lambda cr: cr.chunk.index)
+
+    # ── 3b. Post-process: features + final VMAF outside sweep worker slots ────
+    _post_process_chunks(cfg, do_cfg, chunk_results)
 
     # ── 4. Aggregate metrics (frame-count weighted) ───────────────────────────
     agg = aggregate_metrics_do(chunk_results)

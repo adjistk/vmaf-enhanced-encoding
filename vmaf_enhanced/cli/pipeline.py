@@ -9,6 +9,7 @@ from pathlib import Path
 from ..models import DynamicOptimizerConfig, EvalConfig, QualityResult
 from ..encoding.options import CODEC_PROFILES, validate_hw_accel_support
 from ..ffmpeg.binaries import resolve_ffmpeg_path, resolve_ffprobe_path
+from ..ffmpeg.resources import default_hw_encoder_jobs
 from ..optimizer.dynamic import run_dynamic_optimizer
 from ..optimizer.learned import run_learned_controller
 from ..optimizer.model import HAS_NUMPY, RDCurveModel
@@ -104,9 +105,11 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                    choices=["none", "videotoolbox", "nvenc", "qsv", "amf"],
                    help="GPU/hardware acceleration backend (videotoolbox=Apple, nvenc=NVIDIA, qsv=Intel, amf=AMD). "
                         "Combinations unsupported by the chosen codec are rejected at startup.")
-    p.add_argument("--hw-encoder-jobs", type=int, default=1, metavar="N",
+    p.add_argument("--hw-encoder-jobs", type=int, default=None, metavar="N",
                    help="Max concurrent hardware-encoder FFmpeg processes for non-NVENC "
-                        "backends (default 1). NVENC uses --hw-encoder-sessions instead.")
+                        "backends (default 1). Raising this on VideoToolbox overlaps "
+                        "sweep/final encodes but may cause media-engine contention. "
+                        "NVENC uses --hw-encoder-sessions instead.")
     p.add_argument("--hw-encoder-sessions", type=int, default=8, metavar="N",
                    help="Max concurrent NVENC encode sessions system-wide (default 8). "
                         "One multi-lane sweep opens one session per lane, so 8 lets a "
@@ -173,6 +176,10 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
 
 def main(argv=None):
     args = build_parser(prog="python -m vmaf_enhanced pipeline").parse_args(argv)
+    if args.hw_encoder_jobs is None:
+        args.hw_encoder_jobs = default_hw_encoder_jobs(args.hw_accel)
+    else:
+        args.hw_encoder_jobs = max(1, int(args.hw_encoder_jobs))
     ffmpeg_path = resolve_ffmpeg_path(args.ffmpeg)
     ffprobe_path = resolve_ffprobe_path(args.ffprobe, ffmpeg_path)
     args.ffmpeg = ffmpeg_path

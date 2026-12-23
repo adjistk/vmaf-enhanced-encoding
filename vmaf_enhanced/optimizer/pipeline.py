@@ -26,8 +26,8 @@ def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
 
     The sweep is encoded with encode_multilane() — one decode pass fans out to
     all variants.  When VMAF/PSNR/SSIM are requested, encode_multilane_with_vmaf()
-    measures them in-loop if the FFmpeg build supports it, otherwise it falls
-    back to multi-lane encode + sequential metric passes.
+    measures them in-loop on CUDA, or with parallel per-lane FFmpeg processes
+    on CPU (libvmaf is single-threaded per filter instance).
     """
     os.makedirs(cfg.output_dir, exist_ok=True)
 

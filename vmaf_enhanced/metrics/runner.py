@@ -35,6 +35,8 @@ def run_ffmpeg_metrics(
     reference_override: str = "",
     ref_scale: Optional[tuple] = None,
     ref_frame_range: Optional[tuple] = None,
+    thread_budget: Optional[int] = None,
+    align_frame_index: bool = False,
 ) -> dict:
     """
     Run VMAF (+ optionally PSNR/SSIM) via ffmpeg's libvmaf filter.
@@ -79,6 +81,19 @@ def run_ffmpeg_metrics(
       They are NOT directly comparable to SDR VMAF scores from non-HDR content
       (the tone-mapping step compresses the HDR range non-linearly), but they
       are internally consistent — which is what the optimizer needs.
+
+    thread_budget      : optional per-process thread budget. Used when several
+                         lane measurements run as parallel processes, so each
+                         process takes its share of the cores instead of
+                         applying the whole per-worker budget.
+    align_frame_index  : when True (and ref_frame_range is not set), synthesise
+                         frame-index timestamps on both branches so framesync
+                         pairs distorted frame i with reference frame i.  Needed
+                         for file-to-file measurement where container start
+                         offsets differ (e.g. a stream-copy chunk reference
+                         starting at a non-zero first PTS vs an encoded MP4
+                         starting at 0) — plain PTS-based framesync would
+                         otherwise mispair frames and tank VMAF/PSNR.
     """
     ref_path = reference_override or cfg.reference
     psnr_stats = f"{json_out}.psnr.stats"
@@ -123,6 +138,14 @@ def run_ffmpeg_metrics(
         else:
             ref_pre_filter = f"trim=start_frame={start_frame}:end_frame={end_frame}"
             dist_pre_filter = f"trim=end_frame={frame_count}"
+    elif align_frame_index:
+        meta = cfg.color_meta or {}
+        fps_num = int(meta.get("fps_num") or 0)
+        fps_den = int(meta.get("fps_den") or 1)
+        if fps_num > 0:
+            ts_norm = f"settb=expr=1/{fps_num},setpts=N*{fps_den}"
+            ref_pre_filter = ts_norm
+            dist_pre_filter = ts_norm
 
     def _vmaf_filter(
         filter_name: str,
@@ -215,12 +238,17 @@ def run_ffmpeg_metrics(
         else:
             log.info("Running FFmpeg VMAF metrics%s …", " [CUDA]" if use_cuda else "")
 
-    total_threads = thread_total(cfg)
-    if total_threads:
-        dec_threads = max(1, total_threads // 4)
-        filt_threads = max(1, total_threads - 2 * dec_threads)
+    if thread_budget is not None:
+        budget = max(1, int(thread_budget))
+        dec_threads = max(1, budget // 4)
+        filt_threads = max(1, budget - 2 * dec_threads)
     else:
-        dec_threads = filt_threads = None
+        total_threads = thread_total(cfg)
+        if total_threads:
+            dec_threads = max(1, total_threads // 4)
+            filt_threads = max(1, total_threads - 2 * dec_threads)
+        else:
+            dec_threads = filt_threads = None
 
     def _run_vmaf_cmd(fc: str, out_maps=(), cuda: bool = False) -> subprocess.CompletedProcess:
         cmd = [cfg.ffmpeg_path, "-y"]

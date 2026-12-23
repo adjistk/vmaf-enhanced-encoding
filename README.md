@@ -270,6 +270,8 @@ for clip in ./masters/*.mov; do
 done
 ```
 
+Note: training features (SI/TI/luma) are measured on a 5 fps, max-width 640 px analysis stream decoded from the exact logical chunk window of the original source, matching learned-controller and ladder inference. Training records exported with older versions used different feature values — re-export `records.jsonl` before training.
+
 ### Train the RD model
 
 ```bash
@@ -391,11 +393,12 @@ Ladder generator produces in `--output-dir`:
 | `--crfs` | — | CRF sweep values (overrides `--bitrates`) |
 | `--bitrates` | 200–8000 kbps | Bitrate sweep values |
 | `--jobs` | 2 | Parallel chunk sweeps |
+| `--hw-encoder-jobs` | 1 | Max concurrent hardware-encoder FFmpeg processes (non-NVENC); VideoToolbox can try 2 experimentally |
 | `--vmaf-target` | 93.0 | VMAF floor for optimal selection |
 | `--detector` | `ffmpeg` | Scene detector: `ffmpeg` or `pyscenedetect` |
 | `--scene-threshold` | 27.0 | Detection sensitivity |
 | `--min-chunk-duration` | 2.0s | Minimum chunk length |
-| `--encoder-context` | 2.0s | Pre-roll context for encoder warm-up |
+| `--encoder-context` | 2.0s | Pre-roll context for encoder warm-up (`0` skips pre-roll/trim validation for faster runs) |
 | `--hdr-vmaf-normalise` | auto | Force HDR VMAF normalisation |
 | `--validate` | — | Validate source and exit |
 | `--export-training-data` | — | Path to accumulate oracle training records |
@@ -416,6 +419,8 @@ python3 -m vmaf_enhanced pipeline source.mov --hw-accel qsv
 ```
 
 Note: hardware encoders produce different RD characteristics than software encoders. Don't mix hardware and software oracle runs in the same training dataset.
+
+VideoToolbox concurrency note (Apple M1 Pro, 8 cores, 1080p H.264): default `--hw-encoder-jobs 1` keeps hardware encodes serialized. Raising it to `2` lets a final encode overlap the next 7-lane sweep and reduces CPU idle gaps, but concurrent sweeps/final encodes contend for the media engine (concurrent encode time roughly 1.7–2× slower) with no completed-chunk throughput gain in a 240 s bounded run. Keep the default 1; `--hw-encoder-jobs 2 --jobs 3` is only an experiment for longer clips. For quick performance runs, add `--encoder-context 0`.
 
 ---
 

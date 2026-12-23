@@ -270,6 +270,8 @@ for clip in ./masters/*.mov; do
 done
 ```
 
+注意：训练特征（SI/TI/luma）在 5 fps、最大宽度 640 px 的分析流上计算，并从原片按精确逻辑分块窗口解码，与 learned controller / ladder 推理口径一致。旧版本导出的 `records.jsonl` 使用不同的特征数值，重新训练前请先重新导出训练数据。
+
 ### 训练 RD 模型
 
 ```bash
@@ -391,11 +393,12 @@ Oracle 测量的是从母版到交付编码的质量损失。源文件必须是�
 | `--crfs` | — | CRF 扫描值（覆盖 `--bitrates`） |
 | `--bitrates` | 200–8000 kbps | 码率扫描值 |
 | `--jobs` | 2 | 并行分块扫描数 |
+| `--hw-encoder-jobs` | 1 | 非 NVENC 后端的并发硬件编码进程数上限；VideoToolbox 可实验性尝试 2 |
 | `--vmaf-target` | 93.0 | 最优选择所需的 VMAF 下限 |
 | `--detector` | `ffmpeg` | 场景检测器：`ffmpeg` 或 `pyscenedetect` |
 | `--scene-threshold` | 27.0 | 检测灵敏度 |
 | `--min-chunk-duration` | 2.0s | 最小分块长度 |
-| `--encoder-context` | 2.0s | 编码器预热用的预卷上下文 |
+| `--encoder-context` | 2.0s | 编码器预热用的预卷上下文（设为 `0` 可关闭预卷和 trim 校验以加速） |
 | `--hdr-vmaf-normalise` | auto | 强制启用 HDR VMAF 归一化 |
 | `--validate` | — | 校验源文件后退出 |
 | `--export-training-data` | — | 累积 Oracle 训练记录的路径 |
@@ -416,6 +419,8 @@ python3 -m vmaf_enhanced pipeline source.mov --hw-accel qsv
 ```
 
 注意：硬件编码器产生的 RD 特性与软件编码器不同。不要在同一个训练数据集中混用硬件和软件 Oracle 运行。
+
+VideoToolbox 并发说明（Apple M1 Pro，8 核，1080p H.264）：默认 `--hw-encoder-jobs 1` 让硬件编码保持串行。提高到 `2` 可以重叠最终编码与下一分块的 7-lane sweep，减少 CPU 空档，但并发的 sweep/最终编码会争用媒体引擎（并发编码耗时约慢 1.7–2 倍），在 240s 限时测试中完成帧数并无提升。因此保持默认值 1；`--hw-encoder-jobs 2 --jobs 3` 仅建议在长片上自行实验。纯性能测试可加 `--encoder-context 0` 关闭 2s 预卷与 trim 校验。
 
 ---
 

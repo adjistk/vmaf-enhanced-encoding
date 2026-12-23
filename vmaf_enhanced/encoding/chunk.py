@@ -82,7 +82,9 @@ def encode_chunk_final(
 
     hw = cfg.hw_accel
     encoder = resolve_encoder(cfg.codec, hw)
-    dec_threads, filt_threads, lane_threads = thread_plan(cfg, 1)
+    dec_threads, filt_threads, lane_threads = thread_plan(
+        cfg, 1, hw_encoder=is_hw_encoder(encoder)
+    )
 
     def _encode_cmd(seek_time: float, duration: float) -> list[str]:
         """Shared FFmpeg encode command fragment (no keyframe / frame-count flags)."""

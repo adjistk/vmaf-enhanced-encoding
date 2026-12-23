@@ -28,7 +28,9 @@ def encode_video(
     """Encode reference video at a given bitrate or CRF, with optional GPU acceleration."""
     hw = cfg.hw_accel
     encoder = resolve_encoder(cfg.codec, hw)
-    dec_threads, filt_threads, lane_threads = thread_plan(cfg, 1)
+    dec_threads, filt_threads, lane_threads = thread_plan(
+        cfg, 1, hw_encoder=is_hw_encoder(encoder)
+    )
 
     cmd = [cfg.ffmpeg_path, "-y"]
     if filt_threads:

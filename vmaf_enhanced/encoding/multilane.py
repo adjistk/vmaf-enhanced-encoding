@@ -2,6 +2,8 @@
 
 import logging
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Optional
 
@@ -10,7 +12,7 @@ from ..ffmpeg.binaries import ffmpeg_version_tuple
 from ..ffmpeg.filters import build_normalise_chain, filter_path
 from ..ffmpeg.process import run_ffmpeg_guarded
 from ..ffmpeg.probe import probe_bitrate
-from ..ffmpeg.resources import is_hw_encoder, thread_plan
+from ..ffmpeg.resources import is_hw_encoder, thread_plan, vmaf_lane_plan
 from ..metrics.filters import build_cpu_metric_filter_parts
 from ..metrics.parsers import merge_stats_metrics
 from ..metrics.runner import run_ffmpeg_metrics
@@ -35,6 +37,24 @@ from .options import (
 )
 
 log = logging.getLogger(__name__)
+
+# Process-wide pool for CPU VMAF lane measurements.  Shared across chunk
+# workers: lane tasks are queued globally instead of each chunk running its own
+# fixed-size pool, so a chunk with a partial last batch cannot leave cores idle
+# while another chunk is still measuring.
+_LANE_POOL: Optional[ThreadPoolExecutor] = None
+_LANE_POOL_LOCK = threading.Lock()
+
+
+def _get_lane_pool(max_workers: int) -> ThreadPoolExecutor:
+    global _LANE_POOL
+    with _LANE_POOL_LOCK:
+        if _LANE_POOL is None:
+            _LANE_POOL = ThreadPoolExecutor(
+                max_workers=max(1, int(max_workers)),
+                thread_name_prefix="vmaf-lane",
+            )
+        return _LANE_POOL
 
 
 @dataclass
@@ -92,7 +112,9 @@ def encode_multilane(
     hw     = cfg.hw_accel
     encoder = resolve_encoder(cfg.codec, hw)
     n = len(lanes)
-    dec_threads, filt_threads, lane_threads = thread_plan(cfg, n)
+    dec_threads, filt_threads, lane_threads = thread_plan(
+        cfg, n, hw_encoder=is_hw_encoder(encoder)
+    )
 
     # ── Build filter_complex ─────────────────────────────────────────────────
     # [0:v] → split=N → [v0][v1]...[vN-1]
@@ -188,19 +210,24 @@ def encode_multilane_with_vmaf(
     source_override: str = "",
 ) -> dict:
     """
-    Encode multiple CRF/bitrate variants with in-loop VMAF measurement.
+    Encode multiple CRF/bitrate variants and measure VMAF per lane.
 
-    Implements the Meta in-loop quality metric architecture using FFmpeg CLI
-    loopback decoders (-dec): each encoded lane output is decoded back into a
-    second filtergraph and compared against the pre-encode reference frames,
-    producing VMAF (and optionally PSNR/SSIM) scores per lane without a
-    separate measurement pass.
+    Two measurement architectures are used:
 
-    Requires FFmpeg 7.1+ (loopback decoders + filtergraph chaining).  Falls
-    back to encode_multilane() + sequential run_ffmpeg_metrics() on older
-    versions.
+    * CUDA VMAF (libvmaf_cuda) — Meta-style in-loop measurement using FFmpeg
+      CLI loopback decoders (-dec): each encoded lane output is decoded back
+      into a second filtergraph and compared against the pre-encode reference
+      frames, producing VMAF scores per lane without a separate measurement
+      pass.  Requires FFmpeg 7.1+ (loopback decoders + filtergraph chaining).
 
-    Pipeline topology (2-lane example, SDR):
+    * CPU VMAF — encode all lanes in one pass with encode_multilane() (the
+      hardware-encode gate is released as soon as the encode finishes), then
+      measure each lane in its own FFmpeg process in parallel.  CPU libvmaf
+      is single-threaded per filter instance, so parallel processes scale with
+      cores whereas N libvmaf filters inside one filtergraph serialise on a
+      single filter thread.
+
+    Pipeline topology (in-loop CUDA, 2-lane example, SDR):
     ┌─ Input ──────────────────────────────────────────────────────────────┐
     │ [0:v] → split=4 → [v0][ref0][v1][ref1]                               │
     │ Encode graph: [v0] → output_0.mp4, [v1] → output_1.mp4               │
@@ -211,6 +238,7 @@ def encode_multilane_with_vmaf(
 
     For HDR sources the normalise chain is applied to both [distN] and [refN]
     before libvmaf, matching the existing run_ffmpeg_metrics() HDR behaviour.
+    HDR normalisation uses CPU-only zscale and therefore takes the CPU path.
 
     Parameters
     ----------
@@ -231,26 +259,33 @@ def encode_multilane_with_vmaf(
     if not lanes:
         return {}
 
-    def _sequential_fallback() -> dict:
-        """Encode multi-lane, then measure each lane with a separate pass."""
+    def _measure_lanes_parallel() -> dict:
+        """Encode multi-lane, then measure lanes in parallel FFmpeg processes.
+
+        The hardware-encode gate is only held by encode_multilane(); CPU VMAF
+        measurement runs outside the gate so it can overlap other chunks'
+        encodes and use one process (core) per lane.
+        """
         encode_multilane(cfg, lanes, source_override=source_override)
-        results = {}
-        for lane in lanes:
+        wants_metrics = cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
+        pool_workers, thread_budget = vmaf_lane_plan(cfg, len(lanes))
+
+        def _measure(lane) -> tuple:
             ok = (
                 os.path.exists(lane.output_path)
                 and os.path.getsize(lane.output_path) > 0
             )
             vmaf_data = {}
-            if ok and lane.vmaf_log_path and (
-                cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
-            ):
+            if ok and lane.vmaf_log_path and wants_metrics:
                 vmaf_data = run_ffmpeg_metrics(
                     cfg, lane.output_path, lane.vmaf_log_path,
                     reference_override=source_override or cfg.reference,
                     ref_scale=(lane.width, lane.height) if lane.width and lane.height else None,
+                    thread_budget=thread_budget,
+                    align_frame_index=True,
                 )
             br = probe_bitrate(cfg, lane.output_path) if ok else 0.0
-            results[lane.output_path] = {
+            return lane.output_path, {
                 "encode_ok":    ok,
                 "vmaf":         vmaf_data.get("vmaf"),
                 "psnr":         vmaf_data.get("psnr"),
@@ -258,36 +293,56 @@ def encode_multilane_with_vmaf(
                 "psnr_frames":  vmaf_data.get("psnr_frames", []),
                 "bitrate_kbps": br,
             }
-        return results
 
-    # ── Capability check — loopback decoders + filtergraph chaining (7.1+) ────
-    major, minor = ffmpeg_version_tuple(cfg.ffmpeg_path)
-    if not cfg.enable_vmaf or (major, minor) < (7, 1):
-        if not cfg.enable_vmaf:
-            log.info("VMAF disabled — encoding lanes without in-loop VMAF metrics.")
-        else:
-            reason = (
-                f"FFmpeg {major}.{minor} is older than 7.1 "
-                "(no loopback decoders / filtergraph chaining)"
-            )
-            log.warning(
-                "In-loop VMAF unavailable (%s). "
-                "Falling back to encode_multilane() + sequential VMAF.", reason,
-            )
-        return _sequential_fallback()
+        results = {}
+        if pool_workers <= 1 or len(lanes) <= 1:
+            for lane in lanes:
+                path, outcome = _measure(lane)
+                results[path] = outcome
+            return results
+        pool = _get_lane_pool(pool_workers)
+        futures = [pool.submit(_measure, lane) for lane in lanes]
+        for future in futures:
+            path, outcome = future.result()
+            results[path] = outcome
+        return results
 
     source  = source_override or cfg.reference
     hw      = cfg.hw_accel
     encoder = resolve_encoder(cfg.codec, hw)
     n       = len(lanes)
-    dec_threads, filt_threads, lane_threads = thread_plan(cfg, n)
     hdr     = cfg.hdr_vmaf_normalise
     normalise = build_normalise_chain()
 
-    # Input frames reach the filtergraph as software frames (software decode or
-    # hwaccel decode downloaded to system memory), so libvmaf_cuda needs
-    # explicit hwupload_cuda.
-    use_cuda = use_vmaf_cuda(cfg)
+    # CPU VMAF (or metrics disabled): encode once, measure lanes in parallel.
+    # In-loop measurement only pays off on CUDA where one shared GPU context
+    # serves all lanes; with CPU libvmaf the in-loop graph serialises every
+    # lane on a single filter thread.
+    use_cuda = cfg.enable_vmaf and use_vmaf_cuda(cfg)
+    if not use_cuda:
+        if not cfg.enable_vmaf:
+            log.info("VMAF disabled — encoding lanes, then measuring remaining metrics in parallel.")
+        else:
+            log.info(
+                "CPU VMAF — encoding %d lanes, then measuring each lane in parallel processes …",
+                n,
+            )
+        return _measure_lanes_parallel()
+
+    # ── Capability check — loopback decoders + filtergraph chaining (7.1+) ────
+    major, minor = ffmpeg_version_tuple(cfg.ffmpeg_path)
+    if (major, minor) < (7, 1):
+        log.warning(
+            "In-loop CUDA VMAF unavailable (FFmpeg %d.%d is older than 7.1 — "
+            "no loopback decoders / filtergraph chaining). Falling back to "
+            "multi-lane encode + parallel CPU VMAF.",
+            major, minor,
+        )
+        return _measure_lanes_parallel()
+
+    dec_threads, filt_threads, lane_threads = thread_plan(
+        cfg, n, hw_encoder=is_hw_encoder(encoder)
+    )
     vmaf_name = "libvmaf_cuda" if use_cuda else "libvmaf"
     # Older libvmaf_cuda builds lack psnr / float_ssim feature extractors:
     # keep VMAF on GPU and compute PSNR/SSIM on CPU copies in that case.
@@ -469,8 +524,8 @@ def encode_multilane_with_vmaf(
 
     if result.returncode != 0:
         log.warning(
-            "In-loop VMAF encode failed (returncode=%d). "
-            "Retrying with encode_multilane() + sequential VMAF.",
+            "In-loop CUDA VMAF encode failed (returncode=%d). "
+            "Retrying with encode_multilane() + parallel CPU VMAF.",
             result.returncode,
         )
         log.debug("FFmpeg stderr:\n%s", result.stderr[-3000:])
@@ -489,7 +544,7 @@ def encode_multilane_with_vmaf(
             safe_remove(psnr_stats)
             safe_remove(ssim_stats)
         # Graceful fallback to two-pass approach
-        return _sequential_fallback()
+        return _measure_lanes_parallel()
 
     for lane in lanes:
         encode_ok = (

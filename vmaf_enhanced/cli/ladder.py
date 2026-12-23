@@ -7,6 +7,7 @@ import sys
 
 from ..encoding.options import validate_hw_accel_support
 from ..ffmpeg.binaries import resolve_ffmpeg_path, resolve_ffprobe_path
+from ..ffmpeg.resources import default_hw_encoder_jobs
 from ..ladder.generator import LadderGenerator
 from ..ladder.manifests import print_ladder_report
 from ..ladder.models import DEFAULT_RESOLUTIONS, DEFAULT_VMAF_TARGETS
@@ -58,8 +59,9 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
     p.add_argument("--hw-accel", default="none",
                    choices=["none", "videotoolbox", "nvenc", "qsv", "amf"],
                    help="Hardware encoder backend for --encode (default none)")
-    p.add_argument("--hw-encoder-jobs", type=int, default=1, metavar="N",
-                   help="Max concurrent hardware-encoder FFmpeg processes for --encode (default 1)")
+    p.add_argument("--hw-encoder-jobs", type=int, default=None, metavar="N",
+                   help="Max concurrent hardware-encoder FFmpeg processes for --encode "
+                        "(default 1; VideoToolbox can experiment with 2)")
     p.add_argument("--vmaf-cuda-jobs", type=int, default=1, metavar="N",
                    help="Max concurrent libvmaf_cuda measurement processes (default 1)")
 
@@ -72,6 +74,10 @@ def main(argv=None):
         sys.exit(1)
 
     args = build_parser(prog="python -m vmaf_enhanced ladder").parse_args(argv)
+    if args.hw_encoder_jobs is None:
+        args.hw_encoder_jobs = default_hw_encoder_jobs(args.hw_accel)
+    else:
+        args.hw_encoder_jobs = max(1, int(args.hw_encoder_jobs))
     args.ffmpeg_path  = resolve_ffmpeg_path(args.ffmpeg_path)
     args.ffprobe_path = resolve_ffprobe_path(args.ffprobe_path, args.ffmpeg_path)
 

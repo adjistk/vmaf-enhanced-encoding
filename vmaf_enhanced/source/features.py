@@ -2,6 +2,7 @@
 
 import logging
 import os
+import shutil
 import subprocess
 
 from ..models import ChunkInfo, EvalConfig
@@ -9,11 +10,27 @@ from ..ffmpeg.resources import thread_total
 
 log = logging.getLogger(__name__)
 
+# Feature passes are secondary to encode/VMAF work: run them at the lowest
+# scheduling priority where the platform provides `nice`.
+_NICE = shutil.which("nice")
+
+# Analysis domain for SI/TI features.  Sampling first means scale/Sobel/
+# signalstats only run on 5 fps frames; the width cap keeps 4K sources cheap
+# without upscaling smaller inputs.  Feature values are relative to this
+# domain, so training data produced before this change must be re-exported.
+FEATURE_SAMPLE_FPS = 5.0
+FEATURE_MAX_WIDTH = 640
+_FEATURE_PRE_FILTERS = (
+    f"fps={FEATURE_SAMPLE_FPS:g},"
+    f"scale=w='min({FEATURE_MAX_WIDTH},iw)':h=-2"
+)
+
 
 def extract_shot_features(chunk: ChunkInfo, cfg: EvalConfig) -> dict:
     """
-    Extract cheap perceptual-complexity features from an already-extracted chunk file.
-    Two lightweight FFmpeg filter passes — no encode required, typically 2–5× real-time.
+    Extract cheap perceptual-complexity features for one logical chunk.
+    Two lightweight FFmpeg filter passes on a decimated, downscaled analysis
+    stream (5 fps, max width 640 px) — no encode required.
 
     Pass 1 — signalstats:
         YAVG → mean_luma  (0–255 Y-channel mean)
@@ -25,6 +42,12 @@ def extract_shot_features(chunk: ChunkInfo, cfg: EvalConfig) -> dict:
 
     SI / TI are the ITU-R BT.1683 content-complexity metrics widely used in adaptive
     encoding research. Higher SI = more spatial detail; higher TI = more motion.
+    Values are computed in the 5 fps / ≤640 px analysis domain, so records
+    exported before that change are not numerically comparable.
+
+    Always decodes the exact logical chunk window from chunk.source_path, so
+    oracle training features and learned-controller / ladder inference features
+    share the same window definition.
 
     Returns a flat dict suitable for JSON serialisation and use as an ML feature vector.
     All values are None if the source file is unavailable (safe to train/infer around).
@@ -83,7 +106,7 @@ def extract_shot_features(chunk: ChunkInfo, cfg: EvalConfig) -> dict:
         dec_threads = filt_threads = None
 
     def _feature_cmd(vf: str) -> list:
-        cmd = [cfg.ffmpeg_path]
+        cmd = ([_NICE, "-n", "19"] if _NICE else []) + [cfg.ffmpeg_path]
         if filt_threads:
             cmd += ["-filter_threads", str(filt_threads)]
         cmd += ["-ss", str(chunk.start_time), "-t", str(chunk.duration)]
@@ -95,9 +118,9 @@ def extract_shot_features(chunk: ChunkInfo, cfg: EvalConfig) -> dict:
     # ── Pass 1: base signalstats — TI + mean luma + dynamic range ─────────────
     # metadata=mode=print:file=- writes per-frame stats to stdout (FFmpeg 7+).
     # source_path is always the original full reference; -ss/-t restricts to
-    # this chunk's time window so we don't analyse the whole file.
+    # this chunk's exact logical time window so training and inference match.
     r1 = subprocess.run(
-        _feature_cmd("signalstats,metadata=mode=print:file=-"),
+        _feature_cmd(f"{_FEATURE_PRE_FILTERS},signalstats,metadata=mode=print:file=-"),
         capture_output=True, text=True,
     )
     p1 = _parse_metadata(r1.stdout)
@@ -113,7 +136,10 @@ def extract_shot_features(chunk: ChunkInfo, cfg: EvalConfig) -> dict:
     # luma plane only (consistent with the ITU-R BT.1683 SI definition which
     # computes std-dev of the Sobel-filtered luma frame; mean is a practical proxy).
     r2 = subprocess.run(
-        _feature_cmd("format=gray,sobel,signalstats,metadata=mode=print:file=-"),
+        _feature_cmd(
+            f"{_FEATURE_PRE_FILTERS},format=gray,sobel,signalstats,"
+            "metadata=mode=print:file=-"
+        ),
         capture_output=True, text=True,
     )
     p2 = _parse_metadata(r2.stdout)
