@@ -1,0 +1,399 @@
+"""`pipeline` subcommand: standard sweep, dynamic optimizer, learned controller."""
+
+import argparse
+import json
+import logging
+import os
+from pathlib import Path
+
+from ..models import DynamicOptimizerConfig, EvalConfig, QualityResult
+from ..encoding.options import CODEC_PROFILES, validate_hw_accel_support
+from ..ffmpeg.binaries import resolve_ffmpeg_path, resolve_ffprobe_path
+from ..optimizer.dynamic import run_dynamic_optimizer
+from ..optimizer.learned import run_learned_controller
+from ..optimizer.model import HAS_NUMPY, RDCurveModel
+from ..optimizer.pipeline import run_pipeline
+from ..optimizer.training_data import export_training_data
+from ..reporting.csv_export import (
+    export_chunk_csv,
+    export_csv,
+    export_prediction_accuracy_csv,
+)
+from ..reporting.manifest import write_run_manifest
+from ..reporting.plots import plot_rd_curves, plot_temporal
+from ..source.validation import validate_source
+
+log = logging.getLogger(__name__)
+
+
+def build_parser(prog=None) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Video quality evaluation pipeline (VMAF, PSNR, SSIM, AVQT) with RD-curve graphs",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("reference", help="Path to reference (original) video file")
+    p.add_argument("-o", "--output-dir", default="./eval_output",
+                   help="Directory for outputs")
+    p.add_argument("--validate", action="store_true",
+                   help="Run source validation checks and exit without processing. "
+                        "Use before batch runs to catch bad source files early.")
+    p.add_argument("--codec", default="libx264",
+                   choices=list(CODEC_PROFILES.keys()),
+                   help="Video codec to use for encoding "
+                        "(libsvtav1 is the fastest AV1 software encoder; "
+                        "libaom-av1 is reference AV1 — very slow)")
+    p.add_argument("--preset", default="medium", help="Encoder preset")
+    p.add_argument("--bitrates", nargs="+", type=float,
+                   default=[200, 500, 1000, 2000, 4000, 8000],
+                   metavar="KBPS", help="Bitrate sweep values in kbps")
+    p.add_argument("--crfs", nargs="+", type=int, default=[],
+                   metavar="CRF", help="CRF sweep values (overrides --bitrates)")
+    p.add_argument("--no-vmaf", action="store_true", help="Disable VMAF")
+    p.add_argument("--no-psnr", action="store_true", help="Disable PSNR")
+    p.add_argument("--ssim", action=argparse.BooleanOptionalAction, default=False,
+                   help="Enable SSIM measurement (disabled by default; "
+                        "libvmaf_cuda's float_ssim feature is by far the slowest part of the sweep)")
+    p.add_argument("--avqt", action="store_true", help="Enable AVQT evaluation")
+    p.add_argument("--avqt-path", default="avqt", help="Path to AVQT binary")
+    p.add_argument("--vmaf-model", default="",
+                   help="Path to custom VMAF model .json.  Auto-selected if not set: "
+                        "4K source → vmaf_float_4k_v0.6.1.json, HD → vmaf_float_v0.6.1.json. "
+                        "Omit to use the auto-detected model or FFmpeg's built-in default.")
+    p.add_argument("--pix-fmt", default="",
+                   help="Force output pixel format (e.g. 'yuv420p' to downgrade 10-bit HDR "
+                        "source to 8-bit for Finder preview, or 'yuv420p10le' to preserve bit "
+                        "depth). Default: auto-match source (10-bit source → yuv420p10le). "
+                        "Note: 10-bit H.264 (High 10) is not previewed by macOS QuickTime — "
+                        "use --codec libx265 to preserve HDR and get Finder preview.")
+    p.add_argument("--no-preserve-hdr", action="store_true",
+                   help="Disable HDR metadata passthrough (color primaries, transfer, "
+                        "mastering display, MaxCLL/MaxFALL). Use when intentionally "
+                        "converting HDR to SDR or the encoder rejects the metadata.")
+    # HDR VMAF normalisation: auto-enabled for PQ/HLG sources; explicit flags override.
+    hdr_norm = p.add_mutually_exclusive_group()
+    hdr_norm.add_argument("--hdr-vmaf-normalise", action="store_true", default=False,
+                          help="Force-enable HDR VMAF normalisation: PQ → scene-linear "
+                               "(npl=203) → BT.709 gamma before scoring. Auto-enabled for "
+                               "PQ/HLG sources; use this flag to apply it to SDR content too.")
+    hdr_norm.add_argument("--no-hdr-vmaf-normalise", action="store_true", default=False,
+                          help="Disable HDR VMAF normalisation even for PQ/HLG sources. "
+                               "Use when comparing results to pre-normalised SDR VMAF scores "
+                               "or when your FFmpeg build lacks zscale support.")
+    p.add_argument("--ffmpeg", default="",
+                   help="Path to ffmpeg binary (default: AVENC_FFMPEG env var, else 'ffmpeg')")
+    p.add_argument("--ffprobe", default="",
+                   help="Path to ffprobe binary (default: AVENC_FFPROBE env var, else sibling of ffmpeg, else 'ffprobe')")
+    p.add_argument("--vmaf-accel", default="auto", choices=["auto", "cuda", "cpu"],
+                   help="VMAF feature extraction backend: auto (CUDA if FFmpeg has "
+                        "libvmaf_cuda and source height >= 1080), cuda, or cpu. "
+                        "HDR VMAF normalisation uses CPU-only zscale and always "
+                        "forces the CPU backend.")
+    p.add_argument("--vmaf-cuda-jobs", type=int, default=2, metavar="N",
+                   help="Max concurrent libvmaf_cuda measurement processes (default 2; "
+                        "counts FFmpeg processes, not lanes within a process). "
+                        "2 lets a chunk's final measurement overlap the next chunk's "
+                        "sweep; raise with --jobs at the risk of VRAM contention.")
+    p.add_argument("--keep-encoded", action="store_true",
+                   help="Keep encoded video files after evaluation")
+    p.add_argument("--linear-scale", action="store_true",
+                   help="Use linear x-axis instead of log scale for RD curves")
+    p.add_argument("--threads", type=int, default=0,
+                   help="Number of encoder threads (0=auto)")
+    p.add_argument("--hw-accel", default="none",
+                   choices=["none", "videotoolbox", "nvenc", "qsv", "amf"],
+                   help="GPU/hardware acceleration backend (videotoolbox=Apple, nvenc=NVIDIA, qsv=Intel, amf=AMD). "
+                        "Combinations unsupported by the chosen codec are rejected at startup.")
+    p.add_argument("--hw-encoder-jobs", type=int, default=1, metavar="N",
+                   help="Max concurrent hardware-encoder FFmpeg processes for non-NVENC "
+                        "backends (default 1). NVENC uses --hw-encoder-sessions instead.")
+    p.add_argument("--hw-encoder-sessions", type=int, default=8, metavar="N",
+                   help="Max concurrent NVENC encode sessions system-wide (default 8). "
+                        "One multi-lane sweep opens one session per lane, so 8 lets a "
+                        "7-lane sweep overlap with a 1-session final encode.")
+    p.add_argument("--jobs", type=int, default=2,
+                   help="Parallel chunk workers (dynamic optimizer / learned controller). "
+                        "Ignored in standard single-sweep mode.")
+    p.add_argument("--keyframe-interval", type=int, default=0, metavar="FRAMES",
+                   help="Force keyframe every N frames in all encodes (-g N). "
+                        "Recommended for ABR streaming: 48 for 24fps/2s, 60 for 30fps/2s. "
+                        "0 = encoder default.")
+
+    # ── Dynamic Optimizer ─────────────────────────────────────────────────────
+    do = p.add_argument_group("Dynamic Optimizer (Netflix-style per-shot encoding)")
+    do.add_argument("--dynamic-optimizer", action="store_true",
+                    help="Enable per-shot adaptive encode sweep")
+    do.add_argument("--scene-threshold", type=float, default=27.0, metavar="N",
+                    help="Shot detection sensitivity 0–100. FFmpeg: divided by 100 for "
+                         "scene expr. PySceneDetect: used directly. Higher = fewer cuts. (default: 27)")
+    do.add_argument("--min-chunk-duration", type=float, default=2.0, metavar="SECONDS",
+                    help="Merge chunks shorter than this into the next one (default: 2.0s)")
+    do.add_argument("--vmaf-target", type=float, default=93.0,
+                    help="VMAF floor for optimal encode selection (default: 93.0)")
+    do.add_argument("--optimize-mode", default="crf", choices=["crf", "bitrate"],
+                    help="Whether to sweep and select using CRF or bitrate ladder (default: crf)")
+    do.add_argument("--detector", default="ffmpeg", choices=["ffmpeg", "pyscenedetect"],
+                    help="Scene detection backend; pyscenedetect requires: pip install scenedetect")
+    do.add_argument("--no-concat", action="store_true",
+                    help="Skip final FFmpeg concat; leave per-chunk encodes in place")
+    do.add_argument("--encoder-context", type=float, default=2.0, metavar="SECONDS",
+                    help="Pre-roll context duration for encoder look-ahead warm-up (default: 2.0s). "
+                         "The encoder sees this many seconds of prior frames before the chunk "
+                         "boundary, improving rate allocation at the start of each chunk. "
+                         "Set to 0 to disable (faster but cold look-ahead at every boundary).")
+    do.add_argument("--export-training-data", default="", metavar="PATH",
+                    help="After a --dynamic-optimizer run, export oracle training data to this "
+                         "JSON Lines file. Each line contains {features, sweep, optimal_crf, …} "
+                         "for one chunk. Accumulate across titles, then train with --train-model.")
+
+    # ── Learned Encoding Controller ───────────────────────────────────────────
+    lc = p.add_argument_group(
+        "Learned Encoding Controller",
+        description=(
+            "Train an RDCurveModel from oracle data, then run a predict-mode pipeline "
+            "that replaces per-chunk CRF sweeps with a single cheap feature pass + model inference."
+        ),
+    )
+    lc.add_argument("--train-model", default="", metavar="OUTPUT_JSON",
+                    help="Train RDCurveModel from --training-data and save weights to OUTPUT_JSON. "
+                         "Requires numpy.  Example: --train-model model.json --training-data records.jsonl")
+    lc.add_argument("--training-data", default="", metavar="JSONL_PATH",
+                    help="JSON Lines file produced by one or more --export-training-data runs. "
+                         "Required when using --train-model.")
+    lc.add_argument("--model-path", default="", metavar="JSON_PATH",
+                    help="Path to a trained RDCurveModel JSON (from --train-model). "
+                         "Activates predict mode: one encode per chunk instead of a full CRF sweep.")
+    lc.add_argument("--bit-budget-kbps", type=float, default=0.0, metavar="KBPS",
+                    help="Title-level mean bitrate target in kbps. Activates the "
+                         "TitleBudgetAllocator which assigns per-chunk CRFs via Lagrange "
+                         "optimisation to hit the budget while maximising aggregate VMAF. "
+                         "Requires --model-path. If omitted, per-chunk prediction uses --vmaf-target.")
+    return p
+
+
+def main(argv=None):
+    args = build_parser(prog="python -m vmaf_enhanced pipeline").parse_args(argv)
+    ffmpeg_path = resolve_ffmpeg_path(args.ffmpeg)
+    ffprobe_path = resolve_ffprobe_path(args.ffprobe, ffmpeg_path)
+    args.ffmpeg = ffmpeg_path
+    args.ffprobe = ffprobe_path
+
+    cfg = EvalConfig(
+        reference=args.reference,
+        output_dir=args.output_dir,
+        codec=args.codec,
+        preset=args.preset,
+        bitrates_kbps=args.bitrates,
+        crfs=args.crfs,
+        enable_vmaf=not args.no_vmaf,
+        enable_psnr=not args.no_psnr,
+        enable_ssim=args.ssim,
+        enable_avqt=args.avqt,
+        avqt_path=args.avqt_path,
+        ffmpeg_path=ffmpeg_path,
+        ffprobe_path=ffprobe_path,
+        vmaf_model=args.vmaf_model,
+        vmaf_accel=args.vmaf_accel,
+        vmaf_cuda_jobs=args.vmaf_cuda_jobs,
+        hw_encoder_jobs=args.hw_encoder_jobs,
+        hw_encoder_sessions=args.hw_encoder_sessions,
+        keep_encoded=args.keep_encoded,
+        threads=args.threads,
+        hw_accel=args.hw_accel,
+        parallel_jobs=args.jobs,
+        keyframe_interval=args.keyframe_interval,
+        force_pix_fmt=args.pix_fmt,
+        preserve_hdr=not args.no_preserve_hdr,
+        hdr_vmaf_normalise=args.hdr_vmaf_normalise,
+        hdr_vmaf_normalise_locked=args.hdr_vmaf_normalise or args.no_hdr_vmaf_normalise,
+    )
+
+    # ── Train-model-only mode ─────────────────────────────────────────────────
+    # python pipeline.py placeholder.mov --train-model model.json --training-data records.jsonl
+    # This mode never reads the reference path, so it runs before source validation.
+    if args.train_model:
+        if not args.training_data:
+            log.error("--train-model requires --training-data <path_to_jsonl>")
+            return
+        if not HAS_NUMPY:
+            log.error("--train-model requires numpy.  pip install numpy")
+            return
+        log.info("=== Training RDCurveModel from %s ===", args.training_data)
+        records = []
+        try:
+            with open(args.training_data) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        records.append(json.loads(line))
+        except OSError as e:
+            log.error("Could not read training data %s: %s", args.training_data, e)
+            return
+        log.info("  Loaded %d training records", len(records))
+        model = RDCurveModel()
+        try:
+            model.fit(records)
+        except ValueError as e:
+            log.error("Training failed: %s", e)
+            return
+        model.save(args.train_model)
+        log.info("=== Model saved → %s ===", args.train_model)
+        return
+
+    try:
+        validate_hw_accel_support(cfg.codec, cfg.hw_accel)
+    except ValueError as exc:
+        log.error("%s", exc)
+        return
+
+    log.info("=== Video Quality Evaluation Pipeline ===")
+    log.info("Reference : %s", cfg.reference)
+    log.info("Codec     : %s (preset=%s)", cfg.codec, cfg.preset)
+
+    # ── Source validation (always runs; --validate exits after report) ────────
+    validation = validate_source(args.reference, ffprobe_path=ffprobe_path)
+    validation.print_report()
+    if not validation.ok:
+        log.error("Source validation failed — aborting. Fix errors above and retry.")
+        return
+    if args.validate:
+        return  # --validate flag: report only, no processing
+    if cfg.crfs:
+        log.info("Sweep     : CRF %s", cfg.crfs)
+    else:
+        log.info("Sweep     : Bitrates %s kbps", cfg.bitrates_kbps)
+    log.info("Metrics   : VMAF=%s  PSNR=%s  SSIM=%s  AVQT=%s",
+             cfg.enable_vmaf, cfg.enable_psnr, cfg.enable_ssim, cfg.enable_avqt)
+    log.info("HW Accel  : %s  Jobs=%d  HW-enc-jobs=%d",
+             cfg.hw_accel, cfg.parallel_jobs, cfg.hw_encoder_jobs)
+    log.info("FFmpeg    : %s", cfg.ffmpeg_path)
+
+    # Shared DO config builder (used by both oracle and learned-controller modes)
+    def _build_do_cfg() -> DynamicOptimizerConfig:
+        return DynamicOptimizerConfig(
+            scene_threshold=args.scene_threshold,
+            min_chunk_duration=args.min_chunk_duration,
+            vmaf_target=args.vmaf_target,
+            optimize_mode=args.optimize_mode,
+            detector=args.detector,
+            no_concat=args.no_concat,
+            encoder_context_duration=args.encoder_context,
+            export_training_data=bool(args.export_training_data),
+        )
+
+    # ── Learned Controller mode (predict — no full CRF sweep) ─────────────────
+    # python pipeline.py ref.mp4 --model-path model.json [--bit-budget-kbps 2000]
+    if args.model_path:
+        do_cfg = _build_do_cfg()
+        log.info("── Learned Controller (predict mode) ──────────────────────────")
+        log.info("Model         : %s", args.model_path)
+        if args.bit_budget_kbps > 0:
+            log.info("Budget        : %.0f kbps (TitleBudgetAllocator)", args.bit_budget_kbps)
+        else:
+            log.info("VMAF target   : %.1f (per-chunk CRF prediction)", do_cfg.vmaf_target)
+
+        model = RDCurveModel.load(args.model_path)
+        budget = args.bit_budget_kbps if args.bit_budget_kbps > 0 else None
+        do_result = run_learned_controller(cfg, do_cfg, model, budget_kbps=budget)
+
+        if not do_result.chunk_results:
+            log.error("No chunk results produced. Check errors above.")
+            return
+
+        chunk_csv    = os.path.join(cfg.output_dir, "chunks_results.csv")
+        accuracy_csv = os.path.join(cfg.output_dir, "prediction_accuracy.csv")
+        export_chunk_csv(do_result.chunk_results, chunk_csv)
+        export_prediction_accuracy_csv(do_result.chunk_results, accuracy_csv)
+        agg_result = QualityResult(
+            label="learned_controller",
+            bitrate_kbps=do_result.aggregate_bitrate_kbps,
+            vmaf=do_result.aggregate_vmaf,
+            psnr=do_result.aggregate_psnr,
+            output_path=do_result.final_video_path,
+        )
+        export_csv([agg_result], os.path.join(cfg.output_dir, "results.csv"))
+        write_run_manifest(cfg, args, mode="learned_controller",
+                           do_cfg=_build_do_cfg(),
+                           chunk_results=do_result.chunk_results)
+        log.info("=== Learned Controller complete. Outputs in %s ===", cfg.output_dir)
+        if do_result.final_video_path:
+            log.info("Final video     : %s", do_result.final_video_path)
+        log.info("Per-chunk CSV   : %s", chunk_csv)
+        log.info("Prediction acc. : %s", accuracy_csv)
+        return
+
+    # ── Dynamic Optimizer mode (oracle — full CRF sweep) ──────────────────────
+    if args.dynamic_optimizer:
+        do_cfg = _build_do_cfg()
+        log.info("── Dynamic Optimizer ──────────────────────────────────────────")
+        log.info("Detector      : %s  threshold=%.1f", do_cfg.detector, do_cfg.scene_threshold)
+        log.info("Min chunk     : %.1fs  VMAF target=%.1f  Mode=%s",
+                 do_cfg.min_chunk_duration, do_cfg.vmaf_target, do_cfg.optimize_mode)
+
+        do_result = run_dynamic_optimizer(cfg, do_cfg)
+
+        if not do_result.chunk_results:
+            log.error("No chunk results produced. Check errors above.")
+            return
+
+        title = Path(cfg.reference).stem
+        chunk_csv = os.path.join(cfg.output_dir, "chunks_results.csv")
+        export_chunk_csv(do_result.chunk_results, chunk_csv)
+
+        # Optionally export oracle training records
+        if args.export_training_data:
+            export_training_data(do_result.chunk_results, args.export_training_data)
+
+        # Build a synthetic aggregate QualityResult so existing CSV + plots still work
+        agg_result = QualityResult(
+            label="dynamic_optimized",
+            bitrate_kbps=do_result.aggregate_bitrate_kbps,
+            vmaf=do_result.aggregate_vmaf,
+            psnr=do_result.aggregate_psnr,
+            output_path=do_result.final_video_path,
+        )
+        export_csv([agg_result], os.path.join(cfg.output_dir, "results.csv"))
+
+        write_run_manifest(cfg, args, mode="dynamic_optimizer",
+                           do_cfg=do_cfg,
+                           chunk_results=do_result.chunk_results)
+
+        log.info("=== Dynamic Optimizer complete. Outputs in %s ===", cfg.output_dir)
+        if do_result.final_video_path:
+            log.info("Final video  : %s", do_result.final_video_path)
+        log.info("Per-chunk CSV: %s", chunk_csv)
+        if args.export_training_data:
+            log.info("Training data: %s", args.export_training_data)
+        return
+
+    # ── Standard pipeline mode ────────────────────────────────────────────────
+    if cfg.parallel_jobs > 1:
+        if args.jobs != 2:
+            log.warning(
+                "--jobs=%d has no effect in standard mode (single multi-lane sweep); "
+                "use --dynamic-optimizer or --model-path for parallel chunk workers.",
+                cfg.parallel_jobs,
+            )
+        cfg.parallel_jobs = 1
+    results = run_pipeline(cfg)
+
+    if not results:
+        log.error("No results produced. Check errors above.")
+        return
+
+    title = Path(cfg.reference).stem
+
+    # Export CSV
+    csv_path = os.path.join(cfg.output_dir, "results.csv")
+    export_csv(results, csv_path)
+
+    # Write run manifest
+    write_run_manifest(cfg, args, mode="standard")
+
+    # Plot RD curves
+    graphs_dir = os.path.join(cfg.output_dir, "graphs")
+    plot_rd_curves(results, graphs_dir, title_prefix=title,
+                   log_scale=not args.linear_scale)
+    plot_temporal(results, graphs_dir, title_prefix=title)
+
+    log.info("=== Done. Outputs in %s ===", cfg.output_dir)

@@ -15,7 +15,7 @@ Source video
     │
     ├── PySceneDetect → shot boundaries
     │
-    └── Per-chunk oracle sweep  [video_quality_pipeline.py]
+    └── Per-chunk oracle sweep  [vmaf_enhanced/optimizer]
             ├── Multi-lane CRF sweep (parallel encoders, single decode pass)
             ├── In-loop VMAF measurement per lane (no separate pass)
             │     (HDR: PQ→linear→BT.709 normalisation)
@@ -37,7 +37,7 @@ Training records (accumulated across titles)
                     └── Inference: predict optimal CRF in seconds
                             (replaces hours of trial encodes)
                                     │
-                                    └── LadderGenerator  [ladder_generator.py]
+                                    └── LadderGenerator  [vmaf_enhanced/ladder]
                                             ├── RD surface prediction
                                             │     (resolutions × CRF values)
                                             ├── Pareto frontier → optimal rungs
@@ -133,7 +133,7 @@ The `LaneSpec` dataclass provides the interface between oracle sweep logic and t
 
 ### Content-Adaptive Bitrate Ladder
 
-`ladder_generator.py` generates a per-title ABR ladder from a trained `RDCurveModel`:
+`vmaf_enhanced.ladder` generates a per-title ABR ladder from a trained `RDCurveModel`:
 
 **RD surface prediction** — predicts the full (resolution, CRF) → (VMAF, bitrate) surface across all requested rendition resolutions and CRF values. Resolution scaling uses a content-aware heuristic: complex content (high SI) degrades more when downscaled than simple content, and lower resolution encoders receive a bitrate credit proportional to `scale^1.5`.
 
@@ -178,7 +178,7 @@ Pre-flight validation runs automatically before any processing:
 Use `--validate` to run validation only without encoding:
 
 ```bash
-python3 video_quality_pipeline.py source.mov --validate
+python3 -m vmaf_enhanced pipeline source.mov --validate
 ```
 
 ---
@@ -216,15 +216,15 @@ ffmpeg -filters | grep vmaf
 
 ```bash
 # Bitrate sweep across full source
-python3 video_quality_pipeline.py source.mov --output-dir ./results
+python3 -m vmaf_enhanced pipeline source.mov --output-dir ./results
 
 # CRF sweep
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --crfs 18 20 22 24 26 28 \
   --output-dir ./results
 
 # Specific codec
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --codec libx265 \
   --crfs 18 20 22 24 26 28 \
   --output-dir ./results
@@ -234,7 +234,7 @@ python3 video_quality_pipeline.py source.mov \
 
 ```bash
 # SDR source
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --dynamic-optimizer \
   --detector pyscenedetect \
   --crfs 16 18 20 22 24 26 28 \
@@ -245,7 +245,7 @@ python3 video_quality_pipeline.py source.mov \
   --output-dir ./eval_output/$(basename source.mov .mov)
 
 # HDR source (auto-detected, no flag needed)
-python3 video_quality_pipeline.py hdr_source.mp4 \
+python3 -m vmaf_enhanced pipeline hdr_source.mp4 \
   --dynamic-optimizer \
   --detector pyscenedetect \
   --crfs 16 18 20 22 24 26 28 \
@@ -259,7 +259,7 @@ Run across multiple clips — records accumulate in the same JSONL file:
 
 ```bash
 for clip in ./masters/*.mov; do
-  python3 video_quality_pipeline.py "$clip" \
+  python3 -m vmaf_enhanced pipeline "$clip" \
     --dynamic-optimizer \
     --detector pyscenedetect \
     --crfs 16 18 20 22 24 26 28 \
@@ -273,7 +273,7 @@ done
 ### Train the RD model
 
 ```bash
-python3 video_quality_pipeline.py placeholder.mov \
+python3 -m vmaf_enhanced pipeline placeholder.mov \
   --train-model model.json \
   --training-data records.jsonl
 ```
@@ -281,13 +281,13 @@ python3 video_quality_pipeline.py placeholder.mov \
 ### Learned Controller — fast inference without full sweep
 
 ```bash
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --model-path model.json \
   --vmaf-target 93 \
   --output-dir ./results
 
 # With title-level bitrate budget (Lagrange allocation)
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --model-path model.json \
   --bit-budget-kbps 3000 \
   --output-dir ./results
@@ -297,19 +297,19 @@ python3 video_quality_pipeline.py source.mov \
 
 ```bash
 # Generate ladder from trained model (prediction only, no encoding)
-python3 ladder_generator.py source.mov \
+python3 -m vmaf_enhanced ladder source.mov \
   --model model.json \
   --output-dir ./ladder_output
 
 # Custom resolution set and VMAF targets
-python3 ladder_generator.py source.mov \
+python3 -m vmaf_enhanced ladder source.mov \
   --model model.json \
   --resolutions 360 540 720 1080 \
   --vmaf-targets 65 75 85 92 95 \
   --output-dir ./ladder_output
 
 # Generate and encode all renditions (multi-lane parallel)
-python3 ladder_generator.py source.mov \
+python3 -m vmaf_enhanced ladder source.mov \
   --model model.json \
   --resolutions 360 540 720 1080 \
   --encode \
@@ -322,16 +322,16 @@ Outputs: `ladder.json` (rung definitions with per-chunk CRF assignments), `maste
 
 ```bash
 # Single run
-python3 plot_rd.py eval_output/results.csv -o graphs/
+python3 -m vmaf_enhanced plot-rd eval_output/results.csv -o graphs/
 
 # Codec comparison overlay
-python3 plot_rd.py h264_results.csv \
+python3 -m vmaf_enhanced plot-rd h264_results.csv \
   --compare h265_results.csv av1_results.csv \
   --labels "H.264" "H.265" "AV1" \
   -o graphs/
 
 # With BD-rate table
-python3 plot_rd.py h264_results.csv \
+python3 -m vmaf_enhanced plot-rd h264_results.csv \
   --compare h265_results.csv \
   --labels "H.264 (baseline)" "H.265" \
   --bd-rate \
@@ -406,13 +406,13 @@ Ladder generator produces in `--output-dir`:
 
 ```bash
 # Apple VideoToolbox (macOS)
-python3 video_quality_pipeline.py source.mov --hw-accel videotoolbox
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel videotoolbox
 
 # NVIDIA NVENC
-python3 video_quality_pipeline.py source.mov --hw-accel nvenc
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel nvenc
 
 # Intel QSV
-python3 video_quality_pipeline.py source.mov --hw-accel qsv
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel qsv
 ```
 
 Note: hardware encoders produce different RD characteristics than software encoders. Don't mix hardware and software oracle runs in the same training dataset.

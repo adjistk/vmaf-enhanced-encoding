@@ -1,19 +1,11 @@
-#!/usr/bin/env python3
-"""
-plot_rd.py  –  Generate / regenerate RD-curve graphs from a results CSV.
+"""RD plotting and BD-rate comparison directly from results CSV files."""
 
-Usage:
-    python plot_rd.py results.csv -o graphs/
-    python plot_rd.py results.csv --compare file_a.csv file_b.csv --labels "H.264" "H.265"
-"""
-
-import argparse
 import csv
-import os
-import sys
 import logging
+import os
 from dataclasses import dataclass, field
-from pathlib import Path
+
+from .style import CODEC_COLORS, style_panel
 
 try:
     import matplotlib
@@ -23,13 +15,14 @@ try:
     from matplotlib.lines import Line2D
     HAS_MATPLOTLIB = True
 except ImportError:
+    matplotlib = None
+    plt = None
+    ticker = None
+    Line2D = None
     HAS_MATPLOTLIB = False
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger(__name__)
 
-
-# ──────────────────────────────────────────────────────────────────────────────
 METRIC_META = {
     "vmaf": {"label": "VMAF",      "color": "#2563eb", "ylim": (0, 100)},
     "psnr": {"label": "PSNR (dB)", "color": "#16a34a", "ylim": (20, 55)},
@@ -37,10 +30,9 @@ METRIC_META = {
     "avqt": {"label": "AVQT",      "color": "#ea580c", "ylim": (0, 100)},
 }
 
-CODEC_COLORS = [
-    "#2563eb", "#ea580c", "#16a34a", "#9333ea",
-    "#e11d48", "#0891b2", "#ca8a04", "#64748b",
-]
+
+def _style_ax(ax):
+    style_panel(ax, grid_width=0.6, grid_alpha=0.7)
 
 
 @dataclass
@@ -92,16 +84,6 @@ def rows_to_series(rows: list[dict], label: str) -> Series:
         s.bitrates_by_metric[m] = [b for b, _ in pairs]
         s.scores[m] = [v for _, v in pairs]
     return s
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-
-def _style_ax(ax):
-    ax.set_facecolor("#1e293b")
-    ax.grid(color="#334155", linestyle="--", linewidth=0.6, alpha=0.7)
-    ax.tick_params(colors="#94a3b8", labelsize=8)
-    for spine in ax.spines.values():
-        spine.set_edgecolor("#334155")
 
 
 def plot_single_series(series: Series, output_dir: str, log_scale: bool = True):
@@ -330,53 +312,3 @@ def plot_bd_table(series_list: list[Series], output_dir: str):
     fig.savefig(out, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     plt.close(fig)
     log.info("BD-rate table → %s", out)
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# CLI
-# ──────────────────────────────────────────────────────────────────────────────
-
-def main():
-    if not HAS_MATPLOTLIB:
-        log.error("matplotlib is required: pip install matplotlib")
-        sys.exit(1)
-
-    p = argparse.ArgumentParser(description="Plot RD curves from results CSV(s)")
-    p.add_argument("csv", help="Primary results CSV (from video_quality_pipeline.py)")
-    p.add_argument("--compare", nargs="+", metavar="CSV",
-                   help="Additional CSV files to overlay for comparison")
-    p.add_argument("--labels", nargs="+", metavar="LABEL",
-                   help="Labels for each CSV (primary first)")
-    p.add_argument("-o", "--output-dir", default="./graphs")
-    p.add_argument("--linear-scale", action="store_true",
-                   help="Use linear instead of log x-axis")
-    p.add_argument("--bd-rate", action="store_true",
-                   help="Compute and display approximate BD-rate table")
-    args = p.parse_args()
-
-    log_scale = not args.linear_scale
-    csv_files = [args.csv] + (args.compare or [])
-    default_labels = [Path(f).stem for f in csv_files]
-    labels = args.labels or default_labels
-    labels += default_labels[len(labels):]  # pad if not enough labels
-
-    series_list = []
-    for csv_file, lbl in zip(csv_files, labels):
-        rows = load_csv(csv_file)
-        series_list.append(rows_to_series(rows, lbl))
-
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    if len(series_list) == 1:
-        plot_single_series(series_list[0], args.output_dir, log_scale=log_scale)
-    else:
-        plot_comparison(series_list, args.output_dir, log_scale=log_scale)
-
-    if args.bd_rate and len(series_list) >= 2:
-        plot_bd_table(series_list, args.output_dir)
-
-    log.info("Done. Graphs in %s", args.output_dir)
-
-
-if __name__ == "__main__":
-    main()

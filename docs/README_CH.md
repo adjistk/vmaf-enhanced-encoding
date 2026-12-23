@@ -15,7 +15,7 @@
     │
     ├── PySceneDetect → 镜头边界
     │
-    └── 逐分块 Oracle 扫描  [video_quality_pipeline.py]
+    └── 逐分块 Oracle 扫描  [vmaf_enhanced/optimizer]
             ├── 多路 CRF 扫描（并行编码器，单次解码）
             ├── 每个 lane 的环内 VMAF 测量（无需单独测量）
             │     （HDR：PQ→线性→BT.709 归一化）
@@ -37,7 +37,7 @@
                     └── 推理：在几秒内预测最优 CRF
                             （替代数小时的试编码）
                                     │
-                                    └── LadderGenerator  [ladder_generator.py]
+                                    └── LadderGenerator  [vmaf_enhanced/ladder]
                                             ├── RD 曲面预测
                                             │     （分辨率 × CRF 值）
                                             ├── 帕累托前沿 → 最优档位
@@ -133,7 +133,7 @@ Meta 在 2026 年 3 月的工程博客中描述了两个已经进入 FFmpeg 8.0 
 
 ### 内容自适应码率阶梯
 
-`ladder_generator.py` 从训练好的 `RDCurveModel` 生成逐标题 ABR 阶梯：
+`vmaf_enhanced.ladder` 从训练好的 `RDCurveModel` 生成逐标题 ABR 阶梯：
 
 **RD 曲面预测** — 在所有请求的 rendition 分辨率和 CRF 值上预测完整的（分辨率, CRF）→（VMAF, 码率）曲面。分辨率缩放使用内容感知启发式：复杂内容（高 SI）在降分辨率时质量下降比简单内容更多，而低分辨率编码器获得与 `scale^1.5` 成比例的码率优惠。
 
@@ -178,7 +178,7 @@ OLS 回归将特征向量 `[SI, TI, mean_luma, luma_range, duration]` 映射到�
 使用 `--validate` 只运行校验而不编码：
 
 ```bash
-python3 video_quality_pipeline.py source.mov --validate
+python3 -m vmaf_enhanced pipeline source.mov --validate
 ```
 
 ---
@@ -216,15 +216,15 @@ ffmpeg -filters | grep vmaf
 
 ```bash
 # 对整个源视频进行码率扫描
-python3 video_quality_pipeline.py source.mov --output-dir ./results
+python3 -m vmaf_enhanced pipeline source.mov --output-dir ./results
 
 # CRF 扫描
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --crfs 18 20 22 24 26 28 \
   --output-dir ./results
 
 # 指定编解码器
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --codec libx265 \
   --crfs 18 20 22 24 26 28 \
   --output-dir ./results
@@ -234,7 +234,7 @@ python3 video_quality_pipeline.py source.mov \
 
 ```bash
 # SDR 源
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --dynamic-optimizer \
   --detector pyscenedetect \
   --crfs 16 18 20 22 24 26 28 \
@@ -245,7 +245,7 @@ python3 video_quality_pipeline.py source.mov \
   --output-dir ./eval_output/$(basename source.mov .mov)
 
 # HDR 源（自动检测，无需额外标志）
-python3 video_quality_pipeline.py hdr_source.mp4 \
+python3 -m vmaf_enhanced pipeline hdr_source.mp4 \
   --dynamic-optimizer \
   --detector pyscenedetect \
   --crfs 16 18 20 22 24 26 28 \
@@ -259,7 +259,7 @@ python3 video_quality_pipeline.py hdr_source.mp4 \
 
 ```bash
 for clip in ./masters/*.mov; do
-  python3 video_quality_pipeline.py "$clip" \
+  python3 -m vmaf_enhanced pipeline "$clip" \
     --dynamic-optimizer \
     --detector pyscenedetect \
     --crfs 16 18 20 22 24 26 28 \
@@ -273,7 +273,7 @@ done
 ### 训练 RD 模型
 
 ```bash
-python3 video_quality_pipeline.py placeholder.mov \
+python3 -m vmaf_enhanced pipeline placeholder.mov \
   --train-model model.json \
   --training-data records.jsonl
 ```
@@ -281,13 +281,13 @@ python3 video_quality_pipeline.py placeholder.mov \
 ### 学习控制器 — 无需完整扫描的快速推理
 
 ```bash
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --model-path model.json \
   --vmaf-target 93 \
   --output-dir ./results
 
 # 使用标题级码率预算（拉格朗日分配）
-python3 video_quality_pipeline.py source.mov \
+python3 -m vmaf_enhanced pipeline source.mov \
   --model-path model.json \
   --bit-budget-kbps 3000 \
   --output-dir ./results
@@ -297,19 +297,19 @@ python3 video_quality_pipeline.py source.mov \
 
 ```bash
 # 从训练好的模型生成阶梯（仅预测，不编码）
-python3 ladder_generator.py source.mov \
+python3 -m vmaf_enhanced ladder source.mov \
   --model model.json \
   --output-dir ./ladder_output
 
 # 自定义分辨率集合和 VMAF 目标
-python3 ladder_generator.py source.mov \
+python3 -m vmaf_enhanced ladder source.mov \
   --model model.json \
   --resolutions 360 540 720 1080 \
   --vmaf-targets 65 75 85 92 95 \
   --output-dir ./ladder_output
 
 # 生成并编码所有 rendition（多路并行）
-python3 ladder_generator.py source.mov \
+python3 -m vmaf_enhanced ladder source.mov \
   --model model.json \
   --resolutions 360 540 720 1080 \
   --encode \
@@ -322,16 +322,16 @@ python3 ladder_generator.py source.mov \
 
 ```bash
 # 单次运行
-python3 plot_rd.py eval_output/results.csv -o graphs/
+python3 -m vmaf_enhanced plot-rd eval_output/results.csv -o graphs/
 
 # 编解码器对比叠加
-python3 plot_rd.py h264_results.csv \
+python3 -m vmaf_enhanced plot-rd h264_results.csv \
   --compare h265_results.csv av1_results.csv \
   --labels "H.264" "H.265" "AV1" \
   -o graphs/
 
 # 带 BD-rate 表
-python3 plot_rd.py h264_results.csv \
+python3 -m vmaf_enhanced plot-rd h264_results.csv \
   --compare h265_results.csv \
   --labels "H.264 (baseline)" "H.265" \
   --bd-rate \
@@ -406,13 +406,13 @@ Oracle 测量的是从母版到交付编码的质量损失。源文件必须是�
 
 ```bash
 # Apple VideoToolbox（macOS）
-python3 video_quality_pipeline.py source.mov --hw-accel videotoolbox
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel videotoolbox
 
 # NVIDIA NVENC
-python3 video_quality_pipeline.py source.mov --hw-accel nvenc
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel nvenc
 
 # Intel QSV
-python3 video_quality_pipeline.py source.mov --hw-accel qsv
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel qsv
 ```
 
 注意：硬件编码器产生的 RD 特性与软件编码器不同。不要在同一个训练数据集中混用硬件和软件 Oracle 运行。
