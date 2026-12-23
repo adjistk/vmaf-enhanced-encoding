@@ -37,6 +37,9 @@ __pycache__/
 .DS_Store
 .obsidian/
 
+# IDE / tooling
+.trae/
+
 # Debug / scratch scripts
 debug.py
 
