@@ -89,6 +89,7 @@ class ChunkInfo:
 
     context_start_frame: int = 0   # keyframe-aligned decode start for encoder preroll;
                                    # equals start_frame when context is disabled
+    sweep_ref_start_frame: Optional[int] = None  # source frame index of sweep clip frame 0
     source_path: str = ""     # sweep-only stream-copy reference (approximate boundary)
 
     # ── Derived properties (all computed from frame indices + fps) ────────────

@@ -3,6 +3,26 @@
 from ..ffmpeg.filters import filter_path
 
 
+def build_window_filter(offset_frames: int, frame_count: int, color_meta=None) -> str:
+    """Build a filter chain trimming both inputs to one logical frame window.
+
+    Keeps frames ``[offset_frames, offset_frames + frame_count)`` and rewrites
+    timestamps as frame indices so framesync pairs the same source/encoded
+    frames even when the input container uses a different timebase.
+    """
+    if frame_count is None or frame_count <= 0:
+        return ""
+    offset = max(0, int(offset_frames or 0))
+    meta = color_meta or {}
+    fps_num = int(meta.get("fps_num") or 0)
+    fps_den = int(meta.get("fps_den") or 1)
+    if fps_num > 0:
+        ts_norm = f"settb=expr=1/{fps_num},setpts=N*{fps_den}"
+    else:
+        ts_norm = "setpts=PTS-STARTPTS"
+    return f"trim=start_frame={offset}:end_frame={offset + frame_count},{ts_norm}"
+
+
 def build_cpu_metric_filter_parts(
     dist_label: str,
     ref_label: str,

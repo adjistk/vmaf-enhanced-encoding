@@ -38,6 +38,65 @@ def probe_bitrate(cfg: EvalConfig, video_path: str) -> float:
     return 0.0
 
 
+def probe_window_bitrate(
+    cfg: EvalConfig,
+    video_path: str,
+    start_frame: int,
+    frame_count: int,
+    fps: float = 0.0,
+) -> float:
+    """Return video bitrate (kbps) over a logical frame window using packet sizes.
+
+    Reads only packet headers (no decoding) via ffprobe and sums encoded bytes
+    for frames in ``[start_frame, start_frame + frame_count)``.  Used by the
+    per-chunk sweep so keyframe pre-roll frames outside the logical chunk do
+    not distort the bitrate estimate.  Falls back to probe_bitrate() when the
+    window cannot be measured.
+    """
+    meta = cfg.color_meta or {}
+    frame_rate = float(fps or meta.get("fps") or 0.0)
+    fps_num = int(meta.get("fps_num") or 0)
+    fps_den = int(meta.get("fps_den") or 1)
+    if fps_num > 0 and fps_den > 0:
+        frame_rate = fps_num / fps_den
+    if frame_rate <= 0 or frame_count is None or frame_count <= 0:
+        return probe_bitrate(cfg, video_path)
+
+    cmd = [
+        cfg.ffprobe_path, "-v", "quiet",
+        "-select_streams", "v:0",
+        "-show_entries", "packet=pts_time,size",
+        "-of", "json",
+        video_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        log.warning("ffprobe packet scan failed for %s", video_path)
+        return probe_bitrate(cfg, video_path)
+    try:
+        packets = json.loads(result.stdout).get("packets", [])
+    except (ValueError, json.JSONDecodeError):
+        return probe_bitrate(cfg, video_path)
+
+    start = max(0, int(start_frame or 0))
+    end = start + int(frame_count)
+    total_bytes = 0
+    for packet in packets:
+        try:
+            pts_time = float(packet.get("pts_time"))
+            size = int(packet.get("size", 0))
+        except (TypeError, ValueError):
+            continue
+        frame_idx = int(round(pts_time * frame_rate))
+        if start <= frame_idx < end:
+            total_bytes += size
+    if total_bytes <= 0:
+        return probe_bitrate(cfg, video_path)
+
+    duration_s = int(frame_count) / frame_rate
+    return (total_bytes * 8.0) / (duration_s * 1000.0)
+
+
 def probe_duration(cfg: EvalConfig, path: str = "") -> float:
     """Return video duration in seconds via ffprobe."""
     target = path or cfg.reference

@@ -10,7 +10,7 @@ from ..ffmpeg.filters import build_normalise_chain, filter_path
 from ..ffmpeg.process import run_ffmpeg_guarded
 from ..ffmpeg.resources import thread_total, with_input_threads
 from ..utils.fs import safe_remove
-from .filters import build_cpu_metric_filter_parts
+from .filters import build_cpu_metric_filter_parts, build_window_filter
 from .parsers import merge_stats_metrics
 from .vmaf import (
     HDR_TRANSFERS,
@@ -37,6 +37,8 @@ def run_ffmpeg_metrics(
     ref_frame_range: Optional[tuple] = None,
     thread_budget: Optional[int] = None,
     align_frame_index: bool = False,
+    logical_offset_frames: int = 0,
+    logical_frame_count: Optional[int] = None,
 ) -> dict:
     """
     Run VMAF (+ optionally PSNR/SSIM) via ffmpeg's libvmaf filter.
@@ -96,6 +98,14 @@ def run_ffmpeg_metrics(
                          starting at a non-zero first PTS vs an encoded MP4
                          starting at 0) — plain PTS-based framesync would
                          otherwise mispair frames and tank VMAF/PSNR.
+    logical_offset_frames, logical_frame_count :
+                         trim BOTH the distorted clip and the reference clip to
+                         the same logical window [offset, offset + count) before
+                         scoring.  Used by the per-chunk sweep, whose stream-copy
+                         reference and encoded outputs contain keyframe pre-roll
+                         from the previous shot plus trailing frames outside the
+                         logical chunk.  Pre-roll may stay in the encoding output,
+                         but only the chunk's own frames are measured.
     """
     ref_path = reference_override or cfg.reference
     psnr_stats = f"{json_out}.psnr.stats"
@@ -119,7 +129,17 @@ def run_ffmpeg_metrics(
     ref_input_args = ["-i", ref_path]
     ref_pre_filter = ""
     dist_pre_filter = ""
-    if ref_frame_range is not None:
+    if logical_frame_count is not None:
+        count = int(logical_frame_count)
+        if count <= 0:
+            log.error("Invalid logical_frame_count=%r (empty window)", logical_frame_count)
+            return {}
+        window_filter = build_window_filter(
+            logical_offset_frames, count, cfg.color_meta,
+        )
+        ref_pre_filter = window_filter
+        dist_pre_filter = window_filter
+    elif ref_frame_range is not None:
         start_frame, end_frame = ref_frame_range
         frame_count = end_frame - start_frame
         if frame_count <= 0:

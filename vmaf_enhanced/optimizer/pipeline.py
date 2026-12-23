@@ -21,13 +21,21 @@ def _sweep_label(mode: str, value) -> str:
     return f"crf{value}" if mode == "crf" else f"{int(value)}kbps"
 
 
-def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
+def run_pipeline(
+    cfg: EvalConfig,
+    logical_offset_frames: int = 0,
+    logical_frame_count: Optional[int] = None,
+) -> list[QualityResult]:
     """Run full encode + evaluate pipeline. Returns list of QualityResult.
 
     The sweep is encoded with encode_multilane() — one decode pass fans out to
     all variants.  When VMAF/PSNR/SSIM are requested, encode_multilane_with_vmaf()
     measures them in-loop on CUDA, or with parallel per-lane FFmpeg processes
     on CPU (libvmaf is single-threaded per filter instance).
+
+    logical_offset_frames / logical_frame_count restrict metric measurement to
+    the logical chunk window inside a stream-copy sweep reference clip (the
+    encoded outputs may keep keyframe pre-roll frames).
     """
     os.makedirs(cfg.output_dir, exist_ok=True)
 
@@ -59,7 +67,11 @@ def run_pipeline(cfg: EvalConfig) -> list[QualityResult]:
 
     wants_metrics = cfg.enable_vmaf or cfg.enable_psnr or cfg.enable_ssim
     if wants_metrics:
-        outcomes = encode_multilane_with_vmaf(cfg, lanes)
+        outcomes = encode_multilane_with_vmaf(
+            cfg, lanes,
+            logical_offset_frames=logical_offset_frames,
+            logical_frame_count=logical_frame_count,
+        )
     else:
         enc_ok = encode_multilane(cfg, lanes)
         outcomes = {}

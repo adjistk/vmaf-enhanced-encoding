@@ -11,9 +11,9 @@ from ..models import EvalConfig
 from ..ffmpeg.binaries import ffmpeg_version_tuple
 from ..ffmpeg.filters import build_normalise_chain, filter_path
 from ..ffmpeg.process import run_ffmpeg_guarded
-from ..ffmpeg.probe import probe_bitrate
+from ..ffmpeg.probe import probe_bitrate, probe_window_bitrate
 from ..ffmpeg.resources import is_hw_encoder, thread_plan, vmaf_lane_plan
-from ..metrics.filters import build_cpu_metric_filter_parts
+from ..metrics.filters import build_cpu_metric_filter_parts, build_window_filter
 from ..metrics.parsers import merge_stats_metrics
 from ..metrics.runner import run_ffmpeg_metrics
 from ..metrics.vmaf import (
@@ -55,6 +55,21 @@ def _get_lane_pool(max_workers: int) -> ThreadPoolExecutor:
                 thread_name_prefix="vmaf-lane",
             )
         return _LANE_POOL
+
+
+def _lane_bitrate_kbps(
+    cfg: "EvalConfig",
+    path: str,
+    logical_offset_frames: int,
+    logical_frame_count: Optional[int],
+) -> float:
+    if logical_frame_count is not None:
+        return probe_window_bitrate(
+            cfg, path,
+            max(0, int(logical_offset_frames or 0)),
+            int(logical_frame_count),
+        )
+    return probe_bitrate(cfg, path)
 
 
 @dataclass
@@ -208,6 +223,8 @@ def encode_multilane_with_vmaf(
     cfg:    "EvalConfig",
     lanes:  list,           # list[LaneSpec] — each must have vmaf_log_path set
     source_override: str = "",
+    logical_offset_frames: int = 0,
+    logical_frame_count: Optional[int] = None,
 ) -> dict:
     """
     Encode multiple CRF/bitrate variants and measure VMAF per lane.
@@ -245,6 +262,12 @@ def encode_multilane_with_vmaf(
     cfg   : EvalConfig — hdr_vmaf_normalise, vmaf_model, enable_psnr/ssim etc.
     lanes : list[LaneSpec] — each must have output_path AND vmaf_log_path set.
     source_override : path override for chunk sweep use.
+    logical_offset_frames, logical_frame_count :
+        Optional logical chunk window within the sweep clip.  Encoding still
+        receives the full clip (pre-roll is useful for encoder warm-up), but
+        both the reference and decoded branches are trimmed to this window
+        before VMAF/PSNR/SSIM scoring, and bitrate is summed from encoded
+        packets inside this window only.
 
     Returns
     -------
@@ -282,9 +305,16 @@ def encode_multilane_with_vmaf(
                     reference_override=source_override or cfg.reference,
                     ref_scale=(lane.width, lane.height) if lane.width and lane.height else None,
                     thread_budget=thread_budget,
-                    align_frame_index=True,
+                    align_frame_index=logical_frame_count is None,
+                    logical_offset_frames=logical_offset_frames,
+                    logical_frame_count=logical_frame_count,
                 )
-            br = probe_bitrate(cfg, lane.output_path) if ok else 0.0
+            br = (
+                _lane_bitrate_kbps(
+                    cfg, lane.output_path, logical_offset_frames, logical_frame_count,
+                )
+                if ok else 0.0
+            )
             return lane.output_path, {
                 "encode_ok":    ok,
                 "vmaf":         vmaf_data.get("vmaf"),
@@ -313,6 +343,10 @@ def encode_multilane_with_vmaf(
     n       = len(lanes)
     hdr     = cfg.hdr_vmaf_normalise
     normalise = build_normalise_chain()
+    window_filter = (
+        build_window_filter(logical_offset_frames, int(logical_frame_count), cfg.color_meta)
+        if logical_frame_count is not None else ""
+    )
 
     # CPU VMAF (or metrics disabled): encode once, measure lanes in parallel.
     # In-loop measurement only pays off on CUDA where one shared GPU context
@@ -384,14 +418,20 @@ def encode_multilane_with_vmaf(
     enc_inputs = []
     ref_inputs = []
     for i, lane in enumerate(lanes):
+        # Encoding branches keep the full sweep clip (including pre-roll);
+        # only the measurement reference is trimmed to the logical window.
+        ref_label = f"[ref{i}]"
+        if window_filter:
+            filter_parts.append(f"{ref_label}{window_filter}[refw{i}]")
+            ref_label = f"[refw{i}]"
         if lane.width and lane.height:
             filter_parts.append(f"[v{i}]scale={lane.width}:{lane.height}[vs{i}]")
-            filter_parts.append(f"[ref{i}]scale={lane.width}:{lane.height}[refs{i}]")
+            filter_parts.append(f"{ref_label}scale={lane.width}:{lane.height}[refs{i}]")
             enc_inputs.append(f"[vs{i}]")
             ref_inputs.append(f"[refs{i}]")
         else:
             enc_inputs.append(f"[v{i}]")
-            ref_inputs.append(f"[ref{i}]")
+            ref_inputs.append(ref_label)
 
     encoding_graph = ";".join(filter_parts)
 
@@ -405,6 +445,9 @@ def encode_multilane_with_vmaf(
     stats_by_path = {}
     for i, lane in enumerate(lanes):
         dec_in  = f"[dec:{i}]"
+        if window_filter:
+            vmaf_parts.append(f"{dec_in}{window_filter}[decw{i}]")
+            dec_in = f"[decw{i}]"
         ref_in  = ref_inputs[i]
         vmaf_out = f"[vmaf{i}]"
         psnr_stats = f"{lane.vmaf_log_path}.psnr.stats"
@@ -568,7 +611,12 @@ def encode_multilane_with_vmaf(
             if stats_path:
                 safe_remove(stats_path)
 
-        br = probe_bitrate(cfg, lane.output_path) if encode_ok else 0.0
+        br = (
+            _lane_bitrate_kbps(
+                cfg, lane.output_path, logical_offset_frames, logical_frame_count,
+            )
+            if encode_ok else 0.0
+        )
 
         vmaf_score = vmaf_data.get("vmaf")
         log.info(

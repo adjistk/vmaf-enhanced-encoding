@@ -13,7 +13,7 @@ from ..models import (
     EvalConfig,
 )
 from ..encoding.chunk import encode_chunk_final
-from ..ffmpeg.probe import probe_bitrate
+from ..ffmpeg.probe import probe_bitrate, probe_frame_count
 from ..metrics.runner import run_ffmpeg_metrics
 from ..metrics.vmaf import use_vmaf_cuda
 from ..source.chunks import prepare_chunks, split_chunk
@@ -41,10 +41,14 @@ def _process_chunk(
 
     Sweep reference extraction:
         A stream-copy clip is extracted here for use as the quality-sweep
-        reference.  It is approximate (stream-copy snaps to the nearest source
-        keyframe before the logical boundary), but that is acceptable because
-        sweep VMAF scores are used only for relative CRF comparison within the
-        same chunk.
+        reference and sweep encode input.  Stream-copy snaps to the nearest
+        source keyframe at or before the logical boundary, so the clip may
+        contain pre-roll frames from the previous shot plus trailing frames.
+        The sweep encode keeps the full clip (pre-roll warms up the encoder),
+        but sweep VMAF/PSNR/SSIM measurement trims both the reference and
+        decoded branches to the logical chunk window
+        [sweep_offset, sweep_offset + chunk.frame_count) so pre-roll cannot
+        bias CRF selection.
 
     Final encode:
         encode_chunk_final() always reads from the original source and uses
@@ -82,7 +86,40 @@ def _process_chunk(
     chunk_cfg.hdr_vmaf_normalise_locked = True   # prevent re-probe from clearing it
     chunk_cfg.color_meta                = cfg.color_meta  # reuse parent probe result
 
-    sweep = run_pipeline(chunk_cfg)
+    # Align sweep measurements to the logical chunk frames only.  Sweep
+    # encodes still read the full stream-copy clip (pre-roll retained), but
+    # both reference and distorted branches are measured on the chunk window.
+    sweep_offset_frames = 0
+    sweep_frame_count = None
+    clip_frames = probe_frame_count(cfg, sweep_ref)
+    if chunk.sweep_ref_start_frame is None:
+        log.warning(
+            "[Chunk %04d] Source keyframes unavailable; sweep VMAF will score the "
+            "full sweep reference clip including any pre-roll.",
+            chunk.index,
+        )
+    else:
+        offset = max(0, chunk.start_frame - chunk.sweep_ref_start_frame)
+        if clip_frames > 0 and clip_frames >= offset + chunk.frame_count:
+            sweep_offset_frames = offset
+            sweep_frame_count = chunk.frame_count
+            log.info(
+                "[Chunk %04d] Sweep VMAF window: frames %d–%d of %d-frame sweep ref",
+                chunk.index, offset, offset + chunk.frame_count - 1, clip_frames,
+            )
+        else:
+            log.warning(
+                "[Chunk %04d] Sweep reference clip has %d frames, expected at least "
+                "%d (offset %d + %d logical); measuring the full clip instead.",
+                chunk.index, clip_frames, offset + chunk.frame_count,
+                offset, chunk.frame_count,
+            )
+
+    sweep = run_pipeline(
+        chunk_cfg,
+        logical_offset_frames=sweep_offset_frames,
+        logical_frame_count=sweep_frame_count,
+    )
 
     optimal = select_optimal(sweep, do_cfg)
 

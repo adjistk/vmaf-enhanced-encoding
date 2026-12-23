@@ -200,12 +200,17 @@ def build_chunks(
     chunks: list[ChunkInfo] = []
     for idx, (start_f, end_f) in enumerate(merged):
         ctx_start = context_start_frame(start_f, context_frames, kf_frames)
+        # split_chunk() uses input-side -ss with stream-copy, which starts at the
+        # nearest source keyframe at or before the logical chunk start.
+        kfs_before = [kf for kf in kf_frames if kf <= start_f]
+        sweep_start = max(kfs_before) if kfs_before else None
         chunk = ChunkInfo(
             index=idx,
             start_frame=start_f,
             end_frame=end_f,
             fps=fps,
             context_start_frame=ctx_start,
+            sweep_ref_start_frame=sweep_start,
             source_path=cfg.reference,   # always the original; sweep ref extracted per-chunk
         )
         chunks.append(chunk)
