@@ -45,6 +45,38 @@ def codec_string(codec: str, height: int) -> str:
     return "avc1.640028"
 
 
+def audio_codec_string(codec_name: str, profile: str = "") -> str:
+    """Return an RFC 6381 / HLS codec string for an audio stream.
+
+    Used in the HLS master playlist CODECS attribute (and DASH manifests) so
+    players know which audio decoder to use.  Returns "" when the codec is
+    unknown so callers can fall back to not advertising an audio codec.
+    """
+    c = (codec_name or "").lower()
+    p = (profile or "").lower()
+    if c == "aac":
+        if "hev2" in p or "he-aacv2" in p:
+            return "mp4a.40.29"
+        if "hev1" in p or "he-aac" in p:
+            return "mp4a.40.5"
+        return "mp4a.40.2"      # AAC-LC
+    if c == "ac3":
+        return "ac-3"
+    if c == "eac3":
+        return "ec-3"
+    if c == "mp3":
+        return "mp4a.40.34"
+    if c == "opus":
+        return "opus"
+    if c == "flac":
+        return "flac"
+    if c == "alac":
+        return "alac"
+    if c == "vorbis":
+        return "vorbis"
+    return ""
+
+
 def write_ladder_json(result: LadderResult, output_dir: str) -> str:
     path = os.path.join(output_dir, "ladder.json")
     with open(path, "w") as f:
@@ -60,8 +92,8 @@ def write_hls_manifest(result: LadderResult, output_dir: str) -> str:
 
     Before encoding, media playlists are placeholders.  Running --encode
     replaces them with real fMP4 segment playlists and rewrites this master
-    playlist with actual measured bitrates.  Output is video-only (no audio
-    codec is advertised).
+    playlist with actual measured bitrates.  Encoded masters advertise an
+    audio codec when a source audio track was copied into the renditions.
 
     HLS spec references:
       - EXT-X-STREAM-INF: BANDWIDTH, AVERAGE-BANDWIDTH, RESOLUTION, CODECS

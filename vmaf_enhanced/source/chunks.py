@@ -7,7 +7,12 @@ import subprocess
 from pathlib import Path
 
 from ..models import ChunkInfo, DynamicOptimizerConfig, EvalConfig
-from ..ffmpeg.probe import get_keyframe_frames, probe_color_metadata
+from ..ffmpeg.probe import (
+    get_keyframe_frames,
+    probe_color_metadata,
+    probe_has_audio,
+)
+from ..utils.fs import safe_remove
 
 try:
     from scenedetect import open_video, SceneManager
@@ -268,7 +273,43 @@ def concat_chunks(
         log.error("Concat failed:\n%s", result.stderr[-2000:])
         return ""
     log.info("Assembled %d chunks → %s", len(ordered), out_path)
+    if cfg.copy_audio:
+        mux_source_audio(cfg, out_path)
     return out_path
+
+
+def mux_source_audio(cfg: EvalConfig, video_path: str, source_path: str = "") -> bool:
+    """Copy the source audio track into video_path without re-encoding video.
+
+    The encode pipeline outputs video-only (-an) for VMAF evaluation.  When
+    --copy-audio is passed, this remuxes the first audio stream from the
+    original reference into the finished video.  Returns True on success.
+    """
+    source = source_path or cfg.reference
+    if not probe_has_audio(cfg, source):
+        log.warning("--copy-audio: source has no audio stream (%s)", source)
+        return False
+
+    root, ext = os.path.splitext(video_path)
+    temp_path = f"{root}_audio_tmp{ext}"
+    cmd = [
+        cfg.ffmpeg_path, "-y",
+        "-i", video_path,
+        "-i", source,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c", "copy",
+        temp_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        log.warning("--copy-audio mux failed:\n%s", result.stderr[-1500:])
+        safe_remove(temp_path)
+        return False
+
+    os.replace(temp_path, video_path)
+    log.info("Copied source audio track → %s", video_path)
+    return True
 
 
 def prepare_chunks(cfg: EvalConfig, do_cfg: DynamicOptimizerConfig) -> list:

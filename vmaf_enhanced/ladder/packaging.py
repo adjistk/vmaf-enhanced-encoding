@@ -8,12 +8,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from ..models import DynamicOptimizerConfig, EvalConfig
 from ..encoding.multilane import LaneSpec, encode_multilane_with_vmaf
 from ..encoding.options import validate_hw_accel_support
-from ..ffmpeg.probe import probe_bitrate, probe_color_metadata
+from ..ffmpeg.probe import (
+    probe_audio_info,
+    probe_bitrate,
+    probe_color_metadata,
+    probe_has_audio,
+)
 from ..ffmpeg.resources import default_hw_encoder_jobs
 from ..metrics.runner import auto_configure_metrics
-from ..source.chunks import prepare_chunks
+from ..source.chunks import mux_source_audio, prepare_chunks
 from ..utils.fs import safe_remove
-from .manifests import codec_string
+from .manifests import audio_codec_string, codec_string
 from .models import LadderResult
 
 log = logging.getLogger(__name__)
@@ -67,8 +72,13 @@ def _concat_rendition_chunks(
     return True
 
 
-def _package_rung_hls(ffmpeg_path: str, rung_dir: str) -> bool:
-    """Segment one rung's rendition.mp4 into a real fMP4 HLS media playlist."""
+def _package_rung_hls(ffmpeg_path: str, rung_dir: str, has_audio: bool = False) -> bool:
+    """Segment one rung's rendition.mp4 into a real fMP4 HLS media playlist.
+
+    When rendition.mp4 carries a source audio track (--copy-audio), the audio
+    stream is muxed into the same fMP4 segments as the video; otherwise the
+    output stays video-only.
+    """
     import glob as _glob
     for stale in _glob.glob(os.path.join(rung_dir, "seg_*.m4s")):
         safe_remove(stale)
@@ -77,7 +87,11 @@ def _package_rung_hls(ffmpeg_path: str, rung_dir: str) -> bool:
     cmd = [
         ffmpeg_path, "-y",
         "-i", "rendition.mp4",
-        "-c", "copy", "-an",
+        "-c", "copy",
+    ]
+    if not has_audio:
+        cmd += ["-an"]
+    cmd += [
         "-f", "hls",
         "-hls_time", "6",
         "-hls_playlist_type", "vod",
@@ -99,14 +113,21 @@ def _write_encoded_hls_master(
     output_dir: str,
     rungs: list,
     bitrate_by_label: dict,
+    audio_codec: str = "",
 ) -> str:
-    """Write a video-only HLS master playlist for the packaged renditions."""
+    """Write the HLS master playlist for the packaged renditions.
+
+    When audio_codec is non-empty the audio track is embedded in each
+    rendition's media segments and advertised in STREAM-INF CODECS.
+    """
     lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS", ""]
     for rung in rungs:
         avg_kbps = bitrate_by_label.get(rung.label, rung.predicted_bitrate_kbps)
         avg_bw = int(round(avg_kbps * 1000))
         peak_bw = int(avg_bw * 1.15)
         codecs = codec_string(result.encoding_codec, rung.resolution_height)
+        if audio_codec:
+            codecs = f"{codecs},{audio_codec}"
         lines.append(
             f'#EXT-X-STREAM-INF:BANDWIDTH={peak_bw},'
             f'AVERAGE-BANDWIDTH={avg_bw},'
@@ -127,8 +148,14 @@ def _package_dash_manifest(
     ffmpeg_path: str,
     output_dir: str,
     rungs: list,
+    has_audio: bool = False,
 ) -> str:
-    """Generate a real playable DASH MPD + fMP4 segments from the renditions."""
+    """Generate a real playable DASH MPD + fMP4 segments from the renditions.
+
+    When has_audio is True, the first rendition's audio stream (identical
+    across rungs, copied from the source) is packaged as a separate audio
+    AdaptationSet alongside the video AdaptationSet.
+    """
     import glob as _glob
     for pattern in ("init-stream*.m4s", "chunk-stream*.m4s"):
         for stale in _glob.glob(os.path.join(output_dir, pattern)):
@@ -140,11 +167,16 @@ def _package_dash_manifest(
     for i in range(len(rungs)):
         cmd += ["-map", f"{i}:v:0"]
     streams = ",".join(str(i) for i in range(len(rungs)))
+    adaptation_sets = f"id=0,streams={streams}"
+    if has_audio:
+        audio_stream = len(rungs)
+        cmd += ["-map", "0:a:0"]
+        adaptation_sets += f" id=1,streams={audio_stream}"
     cmd += [
-        "-c", "copy", "-an",
+        "-c", "copy",
         "-f", "dash",
         "-seg_duration", "6",
-        "-adaptation_sets", f"id=0,streams={streams}",
+        "-adaptation_sets", adaptation_sets,
         "manifest.mpd",
     ]
     r = subprocess.run(cmd, cwd=output_dir, capture_output=True, text=True)
@@ -195,6 +227,7 @@ def encode_ladder_renditions(
     cfg.codec        = args.codec
     cfg.preset       = args.preset
     cfg.vmaf_accel   = getattr(args, "vmaf_accel", "auto")
+    cfg.copy_audio   = bool(getattr(args, "copy_audio", True))
     cfg.hw_accel     = getattr(args, "hw_accel", "none") or "none"
     hw_encoder_jobs = getattr(args, "hw_encoder_jobs", None)
     cfg.hw_encoder_jobs = (
@@ -325,6 +358,8 @@ def encode_ladder_renditions(
 
     complete_rungs = []
     bitrate_by_label = {}
+    audio_present = False
+    audio_codec = ""
     for rung in result.rungs:
         rung_dir = os.path.join(output_dir, rung.label)
         if not rung_complete.get(rung.label, False):
@@ -346,7 +381,23 @@ def encode_ladder_renditions(
             rendition_path, cfg.ffmpeg_path,
         ):
             continue
-        if not _package_rung_hls(cfg.ffmpeg_path, rung_dir):
+        if cfg.copy_audio:
+            mux_source_audio(cfg, rendition_path)
+        has_audio = probe_has_audio(cfg, rendition_path)
+        if has_audio:
+            audio_present = True
+            if not audio_codec:
+                info = probe_audio_info(cfg, rendition_path)
+                audio_codec = audio_codec_string(
+                    info.get("codec_name", ""), info.get("profile", ""),
+                )
+                if not audio_codec:
+                    log.warning(
+                        "Unknown audio codec %s — HLS master will not advertise "
+                        "an audio codec.",
+                        info.get("codec_name", "unknown"),
+                    )
+        if not _package_rung_hls(cfg.ffmpeg_path, rung_dir, has_audio=has_audio):
             continue
         br = probe_bitrate(cfg, rendition_path)
         if not br or br <= 0:
@@ -358,9 +409,12 @@ def encode_ladder_renditions(
     if complete_rungs:
         master = _write_encoded_hls_master(
             result, output_dir, complete_rungs, bitrate_by_label,
+            audio_codec=audio_codec,
         )
         log.info("HLS master manifest → %s", master)
-        mpd = _package_dash_manifest(cfg.ffmpeg_path, output_dir, complete_rungs)
+        mpd = _package_dash_manifest(
+            cfg.ffmpeg_path, output_dir, complete_rungs, has_audio=audio_present,
+        )
         if mpd:
             log.info("DASH manifest → %s", mpd)
         if len(complete_rungs) < len(result.rungs):

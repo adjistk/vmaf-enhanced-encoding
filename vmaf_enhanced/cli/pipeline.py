@@ -97,6 +97,11 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                         "while staying within sweep-phase VRAM; raise only if VRAM permits.")
     p.add_argument("--keep-encoded", action="store_true",
                    help="Keep encoded video files after evaluation")
+    p.add_argument("--copy-audio", action=argparse.BooleanOptionalAction, default=True,
+                   help="Copy the source audio track into the final assembled video "
+                        "(stream copy, video is not re-encoded). Enabled by default; "
+                        "use --no-copy-audio for video-only output. Applies to dynamic "
+                        "optimizer / learned controller final output.")
     p.add_argument("--linear-scale", action="store_true",
                    help="Use linear x-axis instead of log scale for RD curves")
     p.add_argument("--threads", type=int, default=0,
@@ -205,6 +210,7 @@ def main(argv=None):
         hw_encoder_jobs=args.hw_encoder_jobs,
         hw_encoder_sessions=args.hw_encoder_sessions,
         keep_encoded=args.keep_encoded,
+        copy_audio=args.copy_audio,
         threads=args.threads,
         hw_accel=args.hw_accel,
         parallel_jobs=args.jobs,

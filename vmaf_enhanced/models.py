@@ -53,6 +53,7 @@ class EvalConfig:
     hw_encoder_sessions: int = 8   # NVENC concurrent encode sessions (one per lane / encode process)
     threads: int = 0               # 0 = auto (per-worker / per-lane budget)
     keep_encoded: bool = False     # keep encoded files after eval
+    copy_audio: bool = True        # mux source audio track into final assembled video
     hw_accel: str = "none"         # "none", "videotoolbox", "nvenc", "qsv", "amf"
     parallel_jobs: int = 2         # parallel encode+evaluate workers
     vmaf_model_auto_done: bool = False  # internal: auto VMAF model probe already attempted

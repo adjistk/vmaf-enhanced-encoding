@@ -39,6 +39,10 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
     p.add_argument("--preset",  default="medium",  help="Encoder preset")
     p.add_argument("--encode",  action="store_true",
                    help="Encode all renditions after ladder generation (slow)")
+    p.add_argument("--copy-audio", action=argparse.BooleanOptionalAction, default=True,
+                   help="Copy the source audio track into each encoded rendition "
+                        "(stream copy, video is not re-encoded). Enabled by default; "
+                        "use --no-copy-audio for video-only output.")
 
     # Scene detection
     p.add_argument("--detector",         default="pyscenedetect",

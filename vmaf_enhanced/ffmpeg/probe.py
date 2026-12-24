@@ -11,6 +11,44 @@ from ..models import EvalConfig
 log = logging.getLogger(__name__)
 
 
+def probe_has_audio(cfg: EvalConfig, path: str) -> bool:
+    """Return True when path contains at least one audio stream."""
+    cmd = [
+        cfg.ffprobe_path, "-v", "quiet",
+        "-select_streams", "a",
+        "-show_entries", "stream=index",
+        "-of", "csv=p=0",
+        path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    return bool(result.stdout.strip())
+
+
+def probe_audio_info(cfg: EvalConfig, path: str) -> dict:
+    """Return {'codec_name': ..., 'profile': ...} for the first audio stream.
+
+    Returns an empty dict when the file has no audio or ffprobe fails.
+    """
+    cmd = [
+        cfg.ffprobe_path, "-v", "quiet",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,profile",
+        "-of", "json",
+        path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        streams = json.loads(result.stdout).get("streams", [])
+        if not streams:
+            return {}
+        return {
+            "codec_name": streams[0].get("codec_name") or "",
+            "profile": streams[0].get("profile") or "",
+        }
+    except (ValueError, json.JSONDecodeError):
+        return {}
+
+
 def probe_bitrate(cfg: EvalConfig, video_path: str) -> float:
     """Return actual video bitrate in kbps using ffprobe."""
     cmd = [
