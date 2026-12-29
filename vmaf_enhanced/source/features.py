@@ -11,8 +11,10 @@ from ..ffmpeg.resources import thread_total
 log = logging.getLogger(__name__)
 
 # Feature passes are secondary to encode/VMAF work: run them at the lowest
-# scheduling priority where the platform provides `nice`.
-_NICE = shutil.which("nice")
+# scheduling priority where the platform provides `nice`.  Restricted to POSIX:
+# on Windows, Git's MSYS nice.EXE mangles quoted filter args (filter chain
+# parse failure, rc=127), silently producing null features.
+_NICE = shutil.which("nice") if os.name == "posix" else None
 
 # Analysis domain for SI/TI features.  Sampling first means scale/Sobel/
 # signalstats only run on 5 fps frames; the width cap keeps 4K sources cheap
