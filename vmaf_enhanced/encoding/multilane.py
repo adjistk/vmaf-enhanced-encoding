@@ -154,7 +154,7 @@ def encode_multilane(
     cmd = [cfg.ffmpeg_path, "-y"]
     if filt_threads:
         cmd += ["-filter_complex_threads", str(filt_threads)]
-    cmd += hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""))
+    cmd += hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""), cfg.decode_accel)
     if dec_threads and hw == "none":
         cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", source]
@@ -505,7 +505,7 @@ def encode_multilane_with_vmaf(
         cmd += ["-init_hw_device", "cuda=cu:0", "-filter_hw_device", "cu"]
     if filt_threads:
         cmd += ["-filter_complex_threads", str(filt_threads)]
-    hw_flags = hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""))
+    hw_flags = hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""), cfg.decode_accel)
     cmd += hw_flags
     if use_cuda and hw == "nvenc" and hw_flags:
         # Decode on the same CUDA device context as the filtergraph instead of

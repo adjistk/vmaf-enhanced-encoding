@@ -229,6 +229,7 @@ def encode_ladder_renditions(
     cfg.vmaf_accel   = getattr(args, "vmaf_accel", "auto")
     cfg.copy_audio   = bool(getattr(args, "copy_audio", True))
     cfg.hw_accel     = getattr(args, "hw_accel", "none") or "none"
+    cfg.decode_accel = getattr(args, "decode_accel", "auto") or "auto"
     hw_encoder_jobs = getattr(args, "hw_encoder_jobs", None)
     cfg.hw_encoder_jobs = (
         max(1, int(hw_encoder_jobs)) if hw_encoder_jobs is not None

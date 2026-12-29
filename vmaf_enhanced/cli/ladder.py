@@ -63,6 +63,10 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
     p.add_argument("--hw-accel", default="none",
                    choices=["none", "videotoolbox", "nvenc", "qsv", "amf"],
                    help="Hardware encoder backend for --encode (default none)")
+    p.add_argument("--decode-accel", default="auto", choices=["auto", "cpu"],
+                   help="Video decode backend for --encode, independent of --hw-accel: "
+                        "auto follows the encoder backend's hardware decoder; "
+                        "cpu forces software decode.")
     p.add_argument("--hw-encoder-jobs", type=int, default=None, metavar="N",
                    help="Max concurrent hardware-encoder FFmpeg processes for --encode "
                         "(default 1; VideoToolbox can experiment with 2)")

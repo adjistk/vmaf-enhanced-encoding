@@ -110,6 +110,11 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                    choices=["none", "videotoolbox", "nvenc", "qsv", "amf"],
                    help="GPU/hardware acceleration backend (videotoolbox=Apple, nvenc=NVIDIA, qsv=Intel, amf=AMD). "
                         "Combinations unsupported by the chosen codec are rejected at startup.")
+    p.add_argument("--decode-accel", default="auto", choices=["auto", "cpu"],
+                   help="Video decode backend, independent of --hw-accel: "
+                        "auto follows the encoder backend's hardware decoder; "
+                        "cpu forces software decode (useful when GPU encode/VMAF "
+                        "already saturate the GPU).")
     p.add_argument("--hw-encoder-jobs", type=int, default=None, metavar="N",
                    help="Max concurrent hardware-encoder FFmpeg processes for non-NVENC "
                         "backends (default 1). Raising this on VideoToolbox overlaps "
@@ -213,6 +218,7 @@ def main(argv=None):
         copy_audio=args.copy_audio,
         threads=args.threads,
         hw_accel=args.hw_accel,
+        decode_accel=args.decode_accel,
         parallel_jobs=args.jobs,
         keyframe_interval=args.keyframe_interval,
         force_pix_fmt=args.pix_fmt,
@@ -277,8 +283,8 @@ def main(argv=None):
         log.info("Sweep     : Bitrates %s kbps", cfg.bitrates_kbps)
     log.info("Metrics   : VMAF=%s  PSNR=%s  SSIM=%s  AVQT=%s",
              cfg.enable_vmaf, cfg.enable_psnr, cfg.enable_ssim, cfg.enable_avqt)
-    log.info("HW Accel  : %s  Jobs=%d  HW-enc-jobs=%d",
-             cfg.hw_accel, cfg.parallel_jobs, cfg.hw_encoder_jobs)
+    log.info("HW Accel  : %s  Decode=%s  Jobs=%d  HW-enc-jobs=%d",
+             cfg.hw_accel, cfg.decode_accel, cfg.parallel_jobs, cfg.hw_encoder_jobs)
     log.info("FFmpeg    : %s", cfg.ffmpeg_path)
 
     # Shared DO config builder (used by both oracle and learned-controller modes)

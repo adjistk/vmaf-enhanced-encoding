@@ -102,6 +102,10 @@ class EncodingOptionsTest(unittest.TestCase):
         )
         self.assertEqual(hwaccel_flags("nvenc", "h264"), ["-hwaccel", "cuda"])
         self.assertEqual(hwaccel_flags("nvenc", "prores"), [])
+        self.assertEqual(hwaccel_flags("nvenc", "h264", "auto"), ["-hwaccel", "cuda"])
+        self.assertEqual(hwaccel_flags("nvenc", "h264", "cpu"), [])
+        self.assertEqual(hwaccel_flags("qsv", "h264", "cpu"), [])
+        self.assertEqual(hwaccel_flags("none", "h264", "cpu"), [])
 
 
 if __name__ == "__main__":

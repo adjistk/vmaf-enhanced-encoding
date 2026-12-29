@@ -394,6 +394,7 @@ Ladder generator produces in `--output-dir`:
 | `--bitrates` | 200–8000 kbps | Bitrate sweep values |
 | `--jobs` | 2 | Parallel chunk sweeps |
 | `--hw-encoder-jobs` | 1 | Max concurrent hardware-encoder FFmpeg processes (non-NVENC); VideoToolbox can try 2 experimentally |
+| `--decode-accel` | `auto` | Decode backend independent of `--hw-accel`: `auto` follows the encoder backend's hardware decoder, `cpu` forces software decode |
 | `--vmaf-target` | 93.0 | VMAF floor for optimal selection |
 | `--detector` | `ffmpeg` | Scene detector: `ffmpeg` or `pyscenedetect` |
 | `--scene-threshold` | 27.0 | Detection sensitivity |
@@ -416,6 +417,9 @@ python3 -m vmaf_enhanced pipeline source.mov --hw-accel nvenc
 
 # Intel QSV
 python3 -m vmaf_enhanced pipeline source.mov --hw-accel qsv
+
+# NVIDIA NVENC encode with CPU software decode (frees the GPU for NVENC + CUDA VMAF)
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel nvenc --decode-accel cpu
 ```
 
 Note: hardware encoders produce different RD characteristics than software encoders. Don't mix hardware and software oracle runs in the same training dataset.

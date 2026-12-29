@@ -203,8 +203,15 @@ def preset_flags(sw_codec: str, hw: str, preset: str) -> list:
     return [f"-{flag_name}", pmap.get(preset, pmap.get("medium", preset))]
 
 
-def hwaccel_flags(hw: str, source_codec: str = "") -> list:
-    """Build input-side hardware acceleration flags."""
+def hwaccel_flags(hw: str, source_codec: str = "", decode_accel: str = "auto") -> list:
+    """Build input-side hardware acceleration flags.
+
+    decode_accel="cpu" forces software decoding independently of the encoder
+    backend (useful when the GPU is already saturated by hardware encoding and
+    CUDA VMAF); "auto" follows the encoder backend as before.
+    """
+    if (decode_accel or "auto").lower() == "cpu":
+        return []
     codec = (source_codec or "").lower()
     if hw == "videotoolbox":
         return ["-hwaccel", "videotoolbox"]

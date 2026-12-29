@@ -66,7 +66,7 @@ def detect_boundaries_ffmpeg(cfg: EvalConfig, do_cfg: DynamicOptimizerConfig) ->
     cmd = [
         cfg.ffmpeg_path, "-i", cfg.reference,
         "-vf", f"select='gt(scene,{threshold})',showinfo",
-        "-vsync", "vfr",
+        "-fps_mode", "vfr",
         "-an", "-f", "null", "-",
     ]
     log.info("Shot detection: FFmpeg select filter (threshold=%.3f) …", threshold)

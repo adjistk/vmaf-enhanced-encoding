@@ -35,7 +35,7 @@ def encode_video(
     cmd = [cfg.ffmpeg_path, "-y"]
     if filt_threads:
         cmd += ["-filter_threads", str(filt_threads)]
-    cmd += hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""))
+    cmd += hwaccel_flags(hw, (cfg.color_meta or {}).get("source_codec", ""), cfg.decode_accel)
     if dec_threads and hw == "none":
         cmd += ["-threads", str(dec_threads)]
     cmd += ["-i", cfg.reference, "-c:v", encoder, "-an"]

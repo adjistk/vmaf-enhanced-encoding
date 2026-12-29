@@ -23,6 +23,7 @@ class CliParserTest(unittest.TestCase):
         self.assertEqual(args.vmaf_accel, "auto")
         self.assertEqual(args.jobs, 2)
         self.assertEqual(args.hw_accel, "none")
+        self.assertEqual(args.decode_accel, "auto")
         self.assertIsNone(args.hw_encoder_jobs)
         self.assertFalse(args.dynamic_optimizer)
         self.assertFalse(args.validate)
@@ -58,7 +59,18 @@ class CliParserTest(unittest.TestCase):
         self.assertEqual(args.detector, "pyscenedetect")
         self.assertEqual(args.jobs, 1)
         self.assertEqual(args.hw_accel, "none")
+        self.assertEqual(args.decode_accel, "auto")
         self.assertIsNone(args.hw_encoder_jobs)
+
+    def test_decode_accel_flag(self):
+        args = pipeline.build_parser().parse_args([
+            "input.mp4", "--hw-accel", "nvenc", "--decode-accel", "cpu",
+        ])
+        self.assertEqual(args.decode_accel, "cpu")
+        ladders = ladder.build_parser().parse_args([
+            "src.mp4", "--model", "model.json", "--decode-accel", "cpu",
+        ])
+        self.assertEqual(ladders.decode_accel, "cpu")
 
     def test_plot_rd_defaults(self):
         args = plot_rd.build_parser().parse_args(["results.csv"])

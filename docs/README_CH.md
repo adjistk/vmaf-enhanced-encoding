@@ -186,8 +186,10 @@ python3 -m vmaf_enhanced pipeline source.mov --validate
 ## 安装
 
 ```bash
-git clone https://github.com/alexkroh/vmaf-enhanced-encoding.git
+git clone https://github.com/adjistk/vmaf-enhanced-encoding.git
 cd vmaf-enhanced-encoding
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
@@ -394,6 +396,7 @@ Oracle 测量的是从母版到交付编码的质量损失。源文件必须是�
 | `--bitrates` | 200–8000 kbps | 码率扫描值 |
 | `--jobs` | 2 | 并行分块扫描数 |
 | `--hw-encoder-jobs` | 1 | 非 NVENC 后端的并发硬件编码进程数上限；VideoToolbox 可实验性尝试 2 |
+| `--decode-accel` | `auto` | 独立于 `--hw-accel` 的解码后端：`auto` 跟随编码后端硬件解码，`cpu` 强制 CPU 软解 |
 | `--vmaf-target` | 93.0 | 最优选择所需的 VMAF 下限 |
 | `--detector` | `ffmpeg` | 场景检测器：`ffmpeg` 或 `pyscenedetect` |
 | `--scene-threshold` | 27.0 | 检测灵敏度 |
@@ -416,6 +419,9 @@ python3 -m vmaf_enhanced pipeline source.mov --hw-accel nvenc
 
 # Intel QSV
 python3 -m vmaf_enhanced pipeline source.mov --hw-accel qsv
+
+# NVIDIA NVENC 编码 + CPU 软解（把 GPU 留给 NVENC 与 CUDA VMAF）
+python3 -m vmaf_enhanced pipeline source.mov --hw-accel nvenc --decode-accel cpu
 ```
 
 注意：硬件编码器产生的 RD 特性与软件编码器不同。不要在同一个训练数据集中混用硬件和软件 Oracle 运行。

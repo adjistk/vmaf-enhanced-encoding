@@ -55,6 +55,7 @@ class EvalConfig:
     keep_encoded: bool = False     # keep encoded files after eval
     copy_audio: bool = True        # mux source audio track into final assembled video
     hw_accel: str = "none"         # "none", "videotoolbox", "nvenc", "qsv", "amf"
+    decode_accel: str = "auto"     # "auto" (follow hw_accel) or "cpu" (force software decode)
     parallel_jobs: int = 2         # parallel encode+evaluate workers
     vmaf_model_auto_done: bool = False  # internal: auto VMAF model probe already attempted
     keyframe_interval: int = 0     # 0 = encoder default; >0 forces -g N (e.g. 48 for 2s@24fps)

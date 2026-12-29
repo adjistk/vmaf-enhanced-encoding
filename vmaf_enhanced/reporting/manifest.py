@@ -95,6 +95,7 @@ def write_run_manifest(
         "codec":             cfg.codec,
         "preset":            cfg.preset,
         "hw_accel":          cfg.hw_accel,
+        "decode_accel":      cfg.decode_accel,
         "hw_encoder_jobs":   cfg.hw_encoder_jobs,
         "hw_encoder_sessions": cfg.hw_encoder_sessions,
         "parallel_jobs":     cfg.parallel_jobs,
