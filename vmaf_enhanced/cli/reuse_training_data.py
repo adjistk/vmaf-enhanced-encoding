@@ -66,9 +66,12 @@ def run_reuse_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
         log.error("Task %r has no stored sweep points in training data.", task_name)
         return
 
+    auto_quality = bool(getattr(args, "auto_quality", False))
     target = float(args.vmaf_target)
     if args.output_dir and args.output_dir != "./eval_output":
         output_dir = args.output_dir
+    elif auto_quality:
+        output_dir = os.path.join("output", f"{task_name}_auto")
     else:
         output_dir = os.path.join("output", f"{task_name}_target{target:g}")
 
@@ -77,6 +80,13 @@ def run_reuse_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
         training_sweep_only=False, vmaf_target=target,
         no_concat=bool(args.no_concat),
     )
+    do_cfg.auto_quality = auto_quality
+    do_cfg.tail_percentile = float(getattr(args, "tail_percentile", 1.0))
+    do_cfg.tail_min_vmaf = float(getattr(args, "tail_min_vmaf", 95.0))
+    do_cfg.plateau_slope = float(getattr(args, "plateau_slope", 0.05))
+    do_cfg.crf_range = tuple(getattr(args, "crf_range", [10, 44]))
+    do_cfg.crf_search = "full"
+    do_cfg.training_anchor_step = int(getattr(args, "training_anchor_step", 6))
     cfg.copy_audio = bool(args.copy_audio)
     if not cfg.reference or not os.path.exists(cfg.reference):
         log.error("Task source video not found: %r", cfg.reference)
@@ -92,7 +102,14 @@ def run_reuse_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
     log.info("Source    : %s", cfg.reference)
     log.info("Codec     : %s  hw=%s  decode=%s  preset=%s",
              cfg.codec, cfg.hw_accel, cfg.decode_accel, cfg.preset)
-    log.info("VMAF target: %.1f  (reusing stored sweep CRFs %s)", target, crfs)
+    if auto_quality:
+        log.info(
+            "VMAF target: AUTO (%s >= %.1f, plateau_slope=%.3f; --vmaf-target %.1f ignored)",
+            "P%g" % do_cfg.tail_percentile if do_cfg.tail_percentile else "min",
+            do_cfg.tail_min_vmaf, do_cfg.plateau_slope, target,
+        )
+    else:
+        log.info("VMAF target: %.1f  (reusing stored sweep CRFs %s)", target, crfs)
     log.info("Output    : %s", output_dir)
 
     try:

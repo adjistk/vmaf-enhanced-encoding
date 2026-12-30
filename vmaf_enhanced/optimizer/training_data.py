@@ -5,6 +5,8 @@ import logging
 import math
 import os
 
+from .auto_quality import compute_frame_stats
+
 log = logging.getLogger(__name__)
 
 TASK_FIELD = "task"
@@ -86,11 +88,27 @@ def build_training_record(chunk_result, task: str = "",
     sweep_curve = []
     for r in chunk_result.sweep_results:
         if r.crf is not None and r.vmaf is not None:
-            sweep_curve.append({
+            point = {
                 "crf":          r.crf,
                 "bitrate_kbps": round(r.bitrate_kbps, 2),
                 "vmaf":         round(r.vmaf, 4),
-            })
+            }
+            p1 = getattr(r, "vmaf_p1", None)
+            p5 = getattr(r, "vmaf_p5", None)
+            mn = getattr(r, "vmaf_min", None)
+            frames = getattr(r, "vmaf_frames", None) or []
+            if frames and (p1 is None or p5 is None or mn is None):
+                stats = compute_frame_stats(frames)
+                p1 = p1 if p1 is not None else stats["vmaf_p1"]
+                p5 = p5 if p5 is not None else stats["vmaf_p5"]
+                mn = mn if mn is not None else stats["vmaf_min"]
+            if p1 is not None:
+                point["vmaf_p1"] = round(float(p1), 4)
+            if p5 is not None:
+                point["vmaf_p5"] = round(float(p5), 4)
+            if mn is not None:
+                point["vmaf_min"] = round(float(mn), 4)
+            sweep_curve.append(point)
     if len(sweep_curve) < max(1, int(min_sweep_points)):
         return None   # need ≥2 RD points for a standalone record
 

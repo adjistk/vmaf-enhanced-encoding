@@ -192,6 +192,77 @@ class CliParserTest(unittest.TestCase):
                 self.assertTrue(cancelled)
                 self.assertFalse(state.exists())
 
+    def test_auto_quality_defaults_and_flags(self):
+        args = pipeline.build_parser().parse_args(["input.mp4"])
+        self.assertFalse(args.auto_quality)
+        self.assertEqual(args.tail_percentile, 1.0)
+        self.assertEqual(args.tail_min_vmaf, 95.0)
+        self.assertEqual(args.plateau_slope, 0.05)
+        self.assertEqual(args.crf_range, [10, 44])
+        self.assertIsNone(args.crf_search)
+        self.assertEqual(args.training_anchor_step, 6)
+        self.assertFalse(args.resweep)
+
+        args = pipeline.build_parser().parse_args([
+            "input.mp4", "--dynamic-optimizer", "--auto-quality",
+            "--tail-percentile", "5", "--tail-min-vmaf", "93",
+            "--plateau-slope", "0.02", "--crf-range", "18", "36",
+            "--crf-search", "full", "--training-anchor-step", "8",
+        ])
+        self.assertTrue(args.auto_quality)
+        self.assertEqual(args.tail_percentile, 5.0)
+        self.assertEqual(args.tail_min_vmaf, 93.0)
+        self.assertEqual(args.plateau_slope, 0.02)
+        self.assertEqual(args.crf_range, [18, 36])
+        self.assertEqual(args.training_anchor_step, 8)
+        self.assertEqual(args.crf_search, "full")
+        self.assertEqual(pipeline._effective_crf_search(args), "full")
+
+        args = pipeline.build_parser().parse_args([
+            "input.mp4", "--dynamic-optimizer", "--auto-quality",
+        ])
+        self.assertEqual(pipeline._effective_crf_search(args), "adaptive")
+
+        # auto-quality + export keeps adaptive (hybrid anchor+refine) by default
+        args = pipeline.build_parser().parse_args([
+            "input.mp4", "--dynamic-optimizer", "--auto-quality",
+            "--export-training-data", "data.jsonl",
+        ])
+        self.assertEqual(pipeline._effective_crf_search(args), "adaptive")
+
+        args = pipeline.build_parser().parse_args(["input.mp4"])
+        self.assertEqual(pipeline._effective_crf_search(args), "full")
+
+    def test_validate_auto_args(self):
+        parse = lambda argv: pipeline.build_parser().parse_args(argv)
+        ok = parse(["input.mp4", "--dynamic-optimizer", "--auto-quality"])
+        self.assertTrue(pipeline._validate_auto_args(ok))
+        bad_no_vmaf = parse([
+            "input.mp4", "--dynamic-optimizer", "--auto-quality", "--no-vmaf",
+        ])
+        self.assertFalse(pipeline._validate_auto_args(bad_no_vmaf))
+        bad_standard = parse(["input.mp4", "--auto-quality"])
+        self.assertFalse(pipeline._validate_auto_args(bad_standard))
+        bad_bitrate = parse([
+            "input.mp4", "--dynamic-optimizer", "--auto-quality",
+            "--optimize-mode", "bitrate",
+        ])
+        self.assertFalse(pipeline._validate_auto_args(bad_bitrate))
+        bad_range = parse(["input.mp4", "--crf-range", "40", "20"])
+        self.assertFalse(pipeline._validate_auto_args(bad_range))
+        bad_adaptive = parse(["input.mp4", "--dynamic-optimizer", "--crf-search", "adaptive"])
+        self.assertFalse(pipeline._validate_auto_args(bad_adaptive))
+        bad_anchor = parse([
+            "input.mp4", "--dynamic-optimizer", "--auto-quality",
+            "--training-anchor-step", "1",
+        ])
+        self.assertFalse(pipeline._validate_auto_args(bad_anchor))
+        reuse_ok = parse([
+            "--reuse-training-data", "t", "--training-data", "d.jsonl",
+            "--auto-quality",
+        ])
+        self.assertTrue(pipeline._validate_auto_args(reuse_ok))
+
     def test_plot_rd_defaults(self):
         args = plot_rd.build_parser().parse_args(["results.csv"])
         self.assertEqual(args.csv, "results.csv")

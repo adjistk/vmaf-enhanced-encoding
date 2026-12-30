@@ -13,6 +13,7 @@ from ..metrics.avqt import run_avqt
 from ..metrics.runner import auto_configure_metrics
 from ..metrics.vmaf import parse_vmaf_log
 from ..utils.fs import safe_remove
+from .auto_quality import compute_frame_stats
 
 log = logging.getLogger(__name__)
 
@@ -119,6 +120,11 @@ def run_pipeline(
                     else outcome.get("vmaf")
                 )
                 result.vmaf_frames = metrics.get("vmaf_frames", [])
+                if result.vmaf_frames:
+                    stats = compute_frame_stats(result.vmaf_frames)
+                    result.vmaf_p1 = stats["vmaf_p1"]
+                    result.vmaf_p5 = stats["vmaf_p5"]
+                    result.vmaf_min = stats["vmaf_min"]
             result.psnr = metrics.get("psnr") if metrics.get("psnr") is not None else outcome.get("psnr")
             result.ssim = metrics.get("ssim") if metrics.get("ssim") is not None else outcome.get("ssim")
             result.psnr_frames = metrics.get("psnr_frames") or outcome.get("psnr_frames", [])

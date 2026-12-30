@@ -38,6 +38,7 @@ def export_chunk_csv(chunk_results: list, path: str):
     fieldnames = [
         "chunk_index", "start_time", "end_time", "duration_s", "frame_count",
         "optimal_label", "optimal_crf", "optimal_target_bitrate_kbps",
+        "effective_target_vmaf", "vmaf_p1", "vmaf_p5",
         "actual_bitrate_kbps", "vmaf", "psnr", "final_encoded_path",
     ]
     with open(path, "w", newline="") as f:
@@ -54,6 +55,17 @@ def export_chunk_csv(chunk_results: list, path: str):
                 "optimal_label":               opt.label if opt else "",
                 "optimal_crf":                 opt.crf if opt else "",
                 "optimal_target_bitrate_kbps": opt.target_bitrate_kbps if opt else "",
+                "effective_target_vmaf":       (
+                    round(opt.vmaf, 4) if opt and opt.vmaf is not None else ""
+                ),
+                "vmaf_p1":                     (
+                    round(opt.vmaf_p1, 4)
+                    if opt and getattr(opt, "vmaf_p1", None) is not None else ""
+                ),
+                "vmaf_p5":                     (
+                    round(opt.vmaf_p5, 4)
+                    if opt and getattr(opt, "vmaf_p5", None) is not None else ""
+                ),
                 "actual_bitrate_kbps":         round(cr.bitrate_kbps, 2),
                 "vmaf":                        round(cr.vmaf, 4) if cr.vmaf is not None else "",
                 "psnr":                        round(cr.psnr, 4) if cr.psnr is not None else "",

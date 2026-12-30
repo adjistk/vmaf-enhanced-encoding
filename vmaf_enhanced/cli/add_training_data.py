@@ -112,14 +112,16 @@ def configs_from_task_config(config: dict, crfs: list, output_dir: str,
     return cfg, do_cfg
 
 
-def _missing_crfs(entry, crfs):
+def _missing_crfs(entry, crfs, resweep: bool = False):
     """Split requested CRFs into (missing, already_present).
 
     A CRF counts as already present only when every stored chunk has a sweep
     point for it with a measured VMAF; such points would be overwritten by a
-    redundant re-encode.
+    redundant re-encode. With resweep=True every requested CRF is re-encoded.
     """
     requested = list(dict.fromkeys(crfs))
+    if resweep:
+        return requested, []
     if not entry or not entry.get("chunks"):
         return requested, []
     stored = entry.get("chunks") or []
@@ -199,7 +201,9 @@ def run_add_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
         log.info("Task config source: legacy manifest %s", manifest_path)
 
     entry = load_task_entry(args.training_data, task_name)
-    crfs, skipped_crfs = _missing_crfs(entry, args.crfs)
+    crfs, skipped_crfs = _missing_crfs(
+        entry, args.crfs, resweep=bool(getattr(args, "resweep", False))
+    )
     if skipped_crfs:
         log.info(
             "CRF(s) already present in all stored chunks, skipping: %s",

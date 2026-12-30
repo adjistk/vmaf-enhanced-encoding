@@ -18,6 +18,11 @@ class QualityResult:
     ssim: Optional[float] = None
     avqt: Optional[float] = None
 
+    # Per-frame VMAF tail statistics (from vmaf_frames)
+    vmaf_p1: Optional[float] = None
+    vmaf_p5: Optional[float] = None
+    vmaf_min: Optional[float] = None
+
     # Per-frame data for temporal plots
     vmaf_frames: list = field(default_factory=list)
     psnr_frames: list = field(default_factory=list)
@@ -144,6 +149,13 @@ class DynamicOptimizerConfig:
     scene_threshold: float = 27.0      # 0–100; maps to FFmpeg scene expr (/100) or PySceneDetect directly
     min_chunk_duration: float = 2.0    # merge chunks shorter than this (seconds)
     vmaf_target: float = 93.0          # VMAF floor for optimal-encode selection
+    auto_quality: bool = False         # per-chunk frame-percentile criterion + adaptive search
+    tail_percentile: float = 1.0       # frame-VMAF percentile: 0=min, 1=P1, 5=P5
+    tail_min_vmaf: float = 95.0        # floor for the selected percentile
+    plateau_slope: float = 0.05        # mean-VMAF gain per CRF saturation threshold
+    crf_search: str = "none"           # "adaptive" / "full" (resolved at runtime)
+    crf_range: tuple = (10, 44)        # inclusive CRF candidate range for auto search
+    training_anchor_step: int = 6      # anchor CRF spacing for auto-quality + training export
     optimize_mode: str = "crf"         # "crf" or "bitrate"
     detector: str = "ffmpeg"           # "ffmpeg" or "pyscenedetect"
     no_concat: bool = False            # skip final FFmpeg concat step

@@ -549,5 +549,58 @@ class AddTrainingDataConfigTest(unittest.TestCase):
             self.assertEqual(open(data_path, encoding="utf-8").read(), before)
 
 
+class AutoQualityTrainingDataTest(unittest.TestCase):
+    def test_export_writes_per_frame_tail_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "data.jsonl")
+            cr = _chunk_result((28, 30), 30, 95.0)
+            cr.sweep_results[0].vmaf_p1 = 95.25
+            cr.sweep_results[0].vmaf_p5 = 96.5
+            cr.sweep_results[0].vmaf_min = 93.0
+            cr.sweep_results[1].vmaf_frames = [94.0] * 5 + [99.0] * 95
+            export_training_data([cr], path, task="TASK-A")
+            rec = load_training_records(path)[0]
+            pts = {p["crf"]: p for p in rec["sweep"]}
+            self.assertEqual(pts[28]["vmaf_p1"], 95.25)
+            self.assertEqual(pts[28]["vmaf_p5"], 96.5)
+            self.assertEqual(pts[28]["vmaf_min"], 93.0)
+            self.assertAlmostEqual(pts[30]["vmaf_min"], 94.0)
+            self.assertIn("vmaf_p1", pts[30])
+            self.assertIn("vmaf_p5", pts[30])
+
+    def test_missing_crfs_resweep_returns_all_requested(self):
+        entry = {"chunks": [{"sweep": [
+            {"crf": 30, "vmaf": 96.0}, {"crf": 40, "vmaf": 94.0},
+        ]}]}
+        missing, skipped = add_training_data._missing_crfs(
+            entry, [30, 40], resweep=True
+        )
+        self.assertEqual(missing, [30, 40])
+        self.assertEqual(skipped, [])
+        # default keeps the skip-already-present behaviour
+        missing, skipped = add_training_data._missing_crfs(entry, [30, 40])
+        self.assertEqual(missing, [])
+        self.assertEqual(skipped, [30, 40])
+
+    def test_resweep_merge_refreshes_legacy_point_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "data.jsonl")
+            legacy_cr = _chunk_result((28, 30), None)
+            export_training_data([legacy_cr], path, task="TASK-A")
+            rec = load_training_records(path)[0]
+            self.assertNotIn("vmaf_p1", rec["sweep"][0])
+
+            fresh = _chunk_result((28, 30), None)
+            for i, p in enumerate(fresh.sweep_results):
+                p.vmaf_p1 = 96.1 + i * 0.1
+                p.vmaf_p5 = 97.0
+                p.vmaf_min = 94.2
+            export_training_data([fresh], path, task="TASK-A")
+            rec = load_training_records(path)[0]
+            self.assertEqual(len(rec["sweep"]), 2)
+            self.assertEqual(rec["sweep"][0]["vmaf_p1"], 96.1)
+            self.assertEqual(rec["sweep"][0]["vmaf_min"], 94.2)
+
+
 if __name__ == "__main__":
     unittest.main()

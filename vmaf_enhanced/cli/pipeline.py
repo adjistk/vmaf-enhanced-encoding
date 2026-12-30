@@ -85,6 +85,49 @@ class CrfSpecAction(argparse.Action):
         setattr(namespace, self.dest, existing)
 
 
+def _effective_crf_search(args) -> str:
+    """Resolve the effective CRF search mode from CLI arguments."""
+    if args.crf_search:
+        return args.crf_search
+    if args.auto_quality and args.dynamic_optimizer:
+        return "adaptive"
+    return "full"
+
+
+def _validate_auto_args(args) -> bool:
+    """Validate auto-quality / CRF-range / criterion arguments."""
+    if args.auto_quality:
+        if args.no_vmaf:
+            log.error("--auto-quality requires VMAF (cannot be used with --no-vmaf)")
+            return False
+        if not args.dynamic_optimizer and not args.reuse_training_data:
+            log.error("--auto-quality is only supported with --dynamic-optimizer "
+                      "or --reuse-training-data")
+            return False
+        if args.dynamic_optimizer and args.optimize_mode == "bitrate":
+            log.error("--auto-quality only supports --optimize-mode crf")
+            return False
+    if args.crf_search == "adaptive" and not args.auto_quality:
+        log.error("--crf-search adaptive requires --auto-quality")
+        return False
+    lo, hi = args.crf_range
+    if lo < 0 or hi > 63 or lo > hi:
+        log.error("--crf-range must satisfy 0 <= LO <= HI <= 63 (got %s %s)", lo, hi)
+        return False
+    if not (0.0 <= float(args.tail_min_vmaf) <= 100.0):
+        log.error("--tail-min-vmaf must be between 0 and 100")
+        return False
+    if float(args.plateau_slope) <= 0:
+        log.error("--plateau-slope must be > 0")
+        return False
+    if int(getattr(args, "training_anchor_step", 6)) < 2:
+        log.error("--training-anchor-step must be >= 2")
+        return False
+    if args.resweep and not args.add_training_data:
+        log.warning("--resweep only applies to --add-training-data; ignoring")
+    return True
+
+
 def build_parser(prog=None) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=prog,
@@ -235,6 +278,30 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                          "Reuses that task's source + encoding parameters from its "
                          "config block, runs a sweep-only pass for --crfs, and merges "
                          "the records into --training-data under that task.")
+    do.add_argument("--auto-quality", action="store_true",
+                    help="逐 chunk 自动质量判定: 用逐帧 VMAF 低分位(默认 P1>=95)作为下限, "
+                         "达不到时按 VMAF(CRF) 均值曲线的饱和拐点停止; 配合 "
+                         "--dynamic-optimizer 时自动做自适应 CRF 搜索, 配合 "
+                         "--reuse-training-data 时用存量逐帧分位统计自动选档。")
+    do.add_argument("--tail-percentile", type=float, default=1.0,
+                    choices=[0.0, 1.0, 5.0],
+                    help="自动判定使用的逐帧 VMAF 分位口径 (0=最低帧, 1=P1, 5=P5; 默认 1.0)")
+    do.add_argument("--tail-min-vmaf", type=float, default=95.0,
+                    help="自动判定的分位下限, 选中最低码率满足该下限的 CRF (默认 95.0)")
+    do.add_argument("--plateau-slope", type=float, default=0.05,
+                    help="分位下限不可达时的饱和拐点阈值: 均值 VMAF 每 1 CRF 增益低于该值即停止 (默认 0.05)")
+    do.add_argument("--crf-range", nargs=2, type=int, default=[10, 44], metavar=("LO", "HI"),
+                    help="自适应搜索的 CRF 闭区间 (默认 10 44); 显式 --crfs 优先")
+    do.add_argument("--crf-search", default=None, choices=["adaptive", "full"],
+                    help="动态优化 CRF 搜索模式: adaptive=粗探+二分, full=全量扫描。"
+                         "默认: --auto-quality 时 adaptive, 否则 full")
+    do.add_argument("--training-anchor-step", type=int, default=6, metavar="N",
+                    help="--auto-quality 与 --export-training-data/--training-sweep-only "
+                         "同时使用时的训练锚点 CRF 步长: 先均匀探测锚点保证 RD 曲线拟合精度, "
+                         "再做自适应细化 (默认 6; 越大编码越少但拟合样本越稀)")
+    do.add_argument("--resweep", action="store_true",
+                    help="仅配合 --add-training-data: 即使 CRF 已存在也重新扫描, "
+                         "覆盖更新该点的逐帧分位统计")
 
     # ── Learned Encoding Controller ───────────────────────────────────────────
     lc = p.add_argument_group(
@@ -270,6 +337,8 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
 
 def main(argv=None):
     args = build_parser(prog="python -m vmaf_enhanced pipeline").parse_args(argv)
+    if not _validate_auto_args(args):
+        return
 
     # ── Add-training-data mode ────────────────────────────────────────────────
     # python pipeline.py --add-training-data output/JUFE-622-LTX --crfs 28 30 \
@@ -427,6 +496,13 @@ def main(argv=None):
             encoder_context_duration=args.encoder_context,
             export_training_data=bool(args.export_training_data),
             training_sweep_only=bool(args.training_sweep_only),
+            auto_quality=bool(args.auto_quality),
+            tail_percentile=float(args.tail_percentile),
+            tail_min_vmaf=float(args.tail_min_vmaf),
+            plateau_slope=float(args.plateau_slope),
+            crf_search=_effective_crf_search(args),
+            crf_range=tuple(args.crf_range),
+            training_anchor_step=int(args.training_anchor_step),
         )
 
     # ── Learned Controller mode (predict — no full CRF sweep) ─────────────────
@@ -478,6 +554,12 @@ def main(argv=None):
         log.info("Detector      : %s  threshold=%.1f", do_cfg.detector, do_cfg.scene_threshold)
         log.info("Min chunk     : %.1fs  VMAF target=%.1f  Mode=%s",
                  do_cfg.min_chunk_duration, do_cfg.vmaf_target, do_cfg.optimize_mode)
+        if do_cfg.auto_quality:
+            log.info("Auto quality  : %s >= %.1f  plateau_slope=%.3f  search=%s  range=%s  anchor_step=%d",
+                     "P%g" % do_cfg.tail_percentile if do_cfg.tail_percentile else "min",
+                     do_cfg.tail_min_vmaf, do_cfg.plateau_slope,
+                     do_cfg.crf_search, do_cfg.crf_range,
+                     do_cfg.training_anchor_step)
 
         do_result = run_dynamic_optimizer(cfg, do_cfg)
 

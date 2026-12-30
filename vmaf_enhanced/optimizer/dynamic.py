@@ -25,6 +25,14 @@ from .common import (
     init_run_config,
     setup_run_dirs,
 )
+from .auto_quality import (
+    Criterion,
+    build_training_anchors,
+    quality_result_to_point,
+    resolve_crf_candidates,
+    search_adaptive_crf,
+    select_auto_point,
+)
 from .pipeline import run_pipeline, select_optimal
 
 log = logging.getLogger(__name__)
@@ -115,11 +123,71 @@ def _process_chunk(
                 offset, chunk.frame_count,
             )
 
-    sweep = run_pipeline(
-        chunk_cfg,
-        logical_offset_frames=sweep_offset_frames,
-        logical_frame_count=sweep_frame_count,
+    auto_quality = bool(getattr(do_cfg, "auto_quality", False))
+    criterion = Criterion(
+        tail_percentile=float(getattr(do_cfg, "tail_percentile", 1.0)),
+        tail_min_vmaf=float(getattr(do_cfg, "tail_min_vmaf", 95.0)),
+        plateau_slope=float(getattr(do_cfg, "plateau_slope", 0.05)),
     )
+    auto_search = auto_quality and getattr(do_cfg, "crf_search", "none") == "adaptive"
+    hybrid_export = bool(
+        auto_search and (do_cfg.export_training_data or do_cfg.training_sweep_only)
+    )
+
+    candidates = None
+    if auto_quality:
+        candidates = resolve_crf_candidates(
+            cfg.crfs, getattr(do_cfg, "crf_range", (10, 44))
+        )
+        if not candidates:
+            log.warning("[Chunk %04d] No CRF candidates for auto quality search.", chunk.index)
+
+    auto_chosen = None
+    selection = None
+    if auto_search and candidates:
+        log.info(
+            "[Chunk %04d] Auto quality search: %d candidate CRFs (%d-%d), "
+            "%s >= %.1f, plateau slope %.3f/CRF",
+            chunk.index, len(candidates), candidates[0], candidates[-1],
+            criterion.tail_field, criterion.tail_min_vmaf,
+            criterion.plateau_slope,
+        )
+        anchors = None
+        if hybrid_export:
+            anchor_step = int(getattr(do_cfg, "training_anchor_step", 6) or 6)
+            anchors = build_training_anchors(candidates, anchor_step)
+            log.info(
+                "[Chunk %04d] Auto quality + training export: probing %d training "
+                "anchors (step %d) + adaptive refinement",
+                chunk.index, len(anchors), anchor_step,
+            )
+
+        def _probe_probe_crfs(crf_subset):
+            probe_cfg = copy.copy(chunk_cfg)
+            probe_cfg.crfs = list(crf_subset)
+            return run_pipeline(
+                probe_cfg,
+                logical_offset_frames=sweep_offset_frames,
+                logical_frame_count=sweep_frame_count,
+            )
+
+        sweep, auto_chosen, info = search_adaptive_crf(
+            candidates, _probe_probe_crfs, criterion, anchors=anchors
+        )
+        selection = info.get("selection")
+        log.info(
+            "[Chunk %04d] Auto search probed CRF %s in %d round(s)%s",
+            chunk.index, info["probed_crfs"], info["rounds"],
+            f" (failed {info['failed_crfs']})" if info["failed_crfs"] else "",
+        )
+    else:
+        if auto_quality and candidates:
+            chunk_cfg.crfs = list(candidates)
+        sweep = run_pipeline(
+            chunk_cfg,
+            logical_offset_frames=sweep_offset_frames,
+            logical_frame_count=sweep_frame_count,
+        )
 
     if do_cfg.training_sweep_only:
         # 仅导出训练数据：跳过最优选择、最终编码、最终质量测量与拼接
@@ -132,7 +200,34 @@ def _process_chunk(
             bitrate_kbps=0.0,
         )
 
-    optimal = select_optimal(sweep, do_cfg)
+    if auto_quality:
+        if selection is None and not auto_search:
+            selection = select_auto_point(
+                [quality_result_to_point(r) for r in sweep], criterion
+            )
+        if selection is not None:
+            chosen_crf = int(selection.point["crf"])
+            if auto_chosen is not None and auto_chosen.crf == chosen_crf:
+                optimal = auto_chosen
+            else:
+                optimal = next((r for r in sweep if r.crf == chosen_crf), None)
+            log.info(
+                "[Chunk %04d] Auto target → CRF %d  effective_target=%.2f  "
+                "%s=%.2f  reason=%s%s",
+                chunk.index, chosen_crf, selection.effective_target,
+                criterion.tail_field, selection.tail_value,
+                selection.reason,
+                "" if selection.met_floor else " (below floor)",
+            )
+        else:
+            optimal = None
+            log.warning(
+                "[Chunk %04d] Auto quality could not select a CRF "
+                "(no per-frame VMAF stats available); skipping target selection.",
+                chunk.index,
+            )
+    else:
+        optimal = select_optimal(sweep, do_cfg)
 
     if optimal:
         log.info("[Chunk %04d] Optimal → %s  VMAF=%s  BR=%.0f kbps",

@@ -16,6 +16,13 @@ from ..encoding.chunk import encode_chunk_final
 from ..ffmpeg.probe import probe_bitrate
 from ..metrics.runner import run_ffmpeg_metrics
 from ..source.chunks import build_chunks, get_keyframe_frames
+from .auto_quality import (
+    AutoSelection,
+    Criterion,
+    point_to_quality_result,
+    select_auto_point,
+    TAIL_FIELD_BY_PERCENTILE,
+)
 from .common import (
     aggregate_metrics_do,
     assemble_final_chunks,
@@ -44,6 +51,43 @@ def select_optimal_from_sweep(sweep: list, vmaf_target: float):
     if meeting:
         return min(meeting, key=lambda p: float(p.get("bitrate_kbps") or 0.0)), True
     return max(valid, key=lambda p: float(p["vmaf"])), False
+
+
+def select_auto_from_sweep(sweep: list, criterion: Criterion):
+    """Pick a stored sweep point using per-frame VMAF tail statistics.
+
+    Returns (QualityResult, AutoSelection). Points lacking the configured
+    tail statistic are excluded; if no usable point remains a ValueError
+    instructs the user to backfill stats via --resweep.
+    """
+    tail_field = TAIL_FIELD_BY_PERCENTILE.get(
+        float(criterion.tail_percentile), "vmaf_p1"
+    )
+    usable = []
+    missing_crfs = []
+    for p in sweep or []:
+        if not isinstance(p, dict):
+            continue
+        if p.get("crf") is not None and p.get("vmaf") is not None:
+            if p.get(tail_field) is None:
+                missing_crfs.append(p.get("crf"))
+                continue
+        usable.append(p)
+    if missing_crfs:
+        log.warning(
+            "Stored sweep points CRF %s lack %s per-frame stats; "
+            "excluded from auto selection.",
+            missing_crfs, tail_field,
+        )
+    selection = select_auto_point(usable, criterion)
+    if selection is None:
+        raise ValueError(
+            f"Stored sweep has no usable per-frame VMAF stats ({tail_field}); "
+            "run --add-training-data <task> --crfs <range> --resweep "
+            "--training-data <path> to backfill."
+        )
+    optimal = point_to_quality_result(selection.point)
+    return optimal, selection
 
 
 def _validated_chunk_boundaries(task_entry: dict, color_meta: dict) -> list[int]:
@@ -219,9 +263,39 @@ def run_reuse_training_data_controller(
              len(stored))
     chunks = build_chunks_from_training_entry(cfg, do_cfg, task_entry)
 
+    auto_quality = bool(getattr(do_cfg, "auto_quality", False))
+    criterion = Criterion(
+        tail_percentile=float(getattr(do_cfg, "tail_percentile", 1.0)),
+        tail_min_vmaf=float(getattr(do_cfg, "tail_min_vmaf", 95.0)),
+        plateau_slope=float(getattr(do_cfg, "plateau_slope", 0.05)),
+    )
+
     plans: dict[int, QualityResult] = {}
     features_by_index: dict[int, dict] = {}
     for chunk, entry in zip(chunks, stored):
+        if auto_quality:
+            optimal, selection = select_auto_from_sweep(
+                entry.get("sweep") or [], criterion
+            )
+            if not selection.met_floor:
+                log.warning(
+                    "[Chunk %04d] %s floor %.1f unreachable; using plateau CRF %s "
+                    "(mean VMAF %.2f, %s %.2f).",
+                    chunk.index, criterion.tail_field, criterion.tail_min_vmaf,
+                    optimal.crf, optimal.vmaf,
+                    criterion.tail_field, selection.tail_value,
+                )
+            plans[chunk.index] = optimal
+            features_by_index[chunk.index] = entry.get("features") or {}
+            log.info(
+                "  [Chunk %04d] auto target → CRF %d  "
+                "(effective_target %.2f, %s %.2f, %.0f kbps, reason=%s)",
+                chunk.index, optimal.crf, optimal.vmaf,
+                criterion.tail_field, selection.tail_value,
+                optimal.bitrate_kbps, selection.reason,
+            )
+            continue
+
         point, met = select_optimal_from_sweep(entry.get("sweep") or [], vmaf_target)
         if point is None:
             raise ValueError(f"chunk {chunk.index} has no valid stored sweep points")

@@ -185,6 +185,85 @@ class ReuseSelectionTest(unittest.TestCase):
             self.assertEqual(result.final_video_path, "final.mp4")
             self.assertAlmostEqual(result.aggregate_vmaf, 96.5)
 
+    def test_select_auto_from_sweep_uses_tail_stats(self):
+        from vmaf_enhanced.optimizer.auto_quality import Criterion
+        sweep = [
+            {"crf": 30, "bitrate_kbps": 700.0, "vmaf": 98.4,
+             "vmaf_p1": 93.0, "vmaf_p5": 95.0, "vmaf_min": 90.0},
+            {"crf": 40, "bitrate_kbps": 500.0, "vmaf": 96.0,
+             "vmaf_p1": 96.0, "vmaf_p5": 95.5, "vmaf_min": 94.0},
+        ]
+        optimal, selection = reuse.select_auto_from_sweep(
+            sweep, Criterion(tail_percentile=1.0, tail_min_vmaf=95.0)
+        )
+        self.assertEqual(optimal.crf, 40)
+        self.assertEqual(optimal.vmaf_p1, 96.0)
+        self.assertTrue(selection.met_floor)
+        self.assertEqual(selection.reason, "tail_floor")
+
+    def test_select_auto_from_sweep_requires_tail_stats(self):
+        from vmaf_enhanced.optimizer.auto_quality import Criterion
+        sweep = [{"crf": 30, "bitrate_kbps": 700.0, "vmaf": 98.0}]
+        with self.assertRaises(ValueError) as ctx:
+            reuse.select_auto_from_sweep(sweep, Criterion())
+        self.assertIn("--resweep", str(ctx.exception))
+
+    def test_controller_auto_quality_selects_per_chunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src.mp4")
+            with open(src, "w") as f:
+                f.write("src")
+            entry = _entry_with_two_chunks()
+            entry["chunks"][0]["sweep"] = [
+                {"crf": 30, "bitrate_kbps": 700.0, "vmaf": 98.0,
+                 "vmaf_p1": 95.2, "vmaf_p5": 96.0, "vmaf_min": 94.5},
+                {"crf": 40, "bitrate_kbps": 500.0, "vmaf": 96.0,
+                 "vmaf_p1": 96.0, "vmaf_p5": 96.5, "vmaf_min": 95.0},
+            ]
+            entry["chunks"][1]["sweep"] = [
+                {"crf": 30, "bitrate_kbps": 700.0, "vmaf": 98.0,
+                 "vmaf_p1": 96.5, "vmaf_p5": 97.0, "vmaf_min": 95.5},
+                {"crf": 40, "bitrate_kbps": 500.0, "vmaf": 94.0,
+                 "vmaf_p1": 93.0, "vmaf_p5": 94.0, "vmaf_min": 91.0},
+            ]
+            cfg = EvalConfig(
+                reference=src, output_dir=os.path.join(tmp, "out"),
+                crfs=[30, 40], ffmpeg_path="ffmpeg",
+            )
+            do_cfg = DynamicOptimizerConfig(
+                vmaf_target=95.0, chunk_dir=os.path.join(tmp, "out", "chunks"),
+                auto_quality=True, tail_percentile=1.0, tail_min_vmaf=95.0,
+            )
+            chunks = [
+                ChunkInfo(index=0, start_frame=0, end_frame=150, fps=30.0),
+                ChunkInfo(index=1, start_frame=150, end_frame=300, fps=30.0),
+            ]
+            encoded = []
+
+            def fake_encode(chunk, optimal, cfg, do_cfg):
+                encoded.append((chunk.index, optimal.crf))
+                path = os.path.join(tmp, f"chunk_{chunk.index}.mp4")
+                with open(path, "w") as f:
+                    f.write("x")
+                return path
+
+            with mock.patch.object(reuse, "setup_run_dirs"), \
+                 mock.patch.object(reuse, "init_run_config"), \
+                 mock.patch.object(reuse, "get_keyframe_frames", return_value=[]), \
+                 mock.patch.object(reuse, "_validated_chunk_boundaries", return_value=[0, 150]), \
+                 mock.patch.object(reuse, "build_chunks", return_value=chunks), \
+                 mock.patch.object(reuse, "encode_chunk_final", side_effect=fake_encode), \
+                 mock.patch.object(reuse, "run_ffmpeg_metrics",
+                                   return_value={"vmaf": 96.5, "psnr": 45.0}), \
+                 mock.patch.object(reuse, "probe_bitrate", return_value=600.0), \
+                 mock.patch.object(reuse, "assemble_final_chunks", return_value="final.mp4"):
+                result = reuse.run_reuse_training_data_controller(
+                    cfg, do_cfg, entry, 95.0
+                )
+
+            self.assertEqual(encoded, [(0, 40), (1, 30)])
+            self.assertEqual([cr.optimal.crf for cr in result.chunk_results], [40, 30])
+
 
 if __name__ == "__main__":
     unittest.main()

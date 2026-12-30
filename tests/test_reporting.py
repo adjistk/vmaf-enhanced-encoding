@@ -73,6 +73,24 @@ class ReportingTest(unittest.TestCase):
         self.assertEqual(acc_rows[1]["chunk_index"], "SUMMARY")
         self.assertIn("MAE=", acc_rows[1]["predicted_vmaf"])
 
+    def test_chunk_csv_reports_effective_target_and_tail_stats(self):
+        chunk = ChunkInfo(index=0, start_frame=0, end_frame=48, fps=24.0)
+        optimal = QualityResult(
+            label="crf28", bitrate_kbps=1000.0, crf=28,
+            vmaf=97.5, vmaf_p1=95.6, vmaf_p5=96.4,
+        )
+        cr = ChunkOptimResult(
+            chunk=chunk, optimal=optimal, final_encoded_path="chunk_0000.mp4",
+            vmaf=97.4, bitrate_kbps=1010.0,
+        )
+        chunk_path = self.tmp / "chunks.csv"
+        export_chunk_csv([cr], str(chunk_path))
+        with open(chunk_path, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0]["effective_target_vmaf"], "97.5")
+        self.assertEqual(rows[0]["vmaf_p1"], "95.6")
+        self.assertEqual(rows[0]["vmaf_p5"], "96.4")
+
     def test_rows_to_series(self):
         rows = [
             {"bitrate_kbps": "2000", "vmaf": "95", "psnr": "42"},

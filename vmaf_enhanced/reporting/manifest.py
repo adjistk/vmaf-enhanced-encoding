@@ -127,6 +127,13 @@ def build_run_manifest(
             "optimize_mode":          do_cfg.optimize_mode,
             "detector":               do_cfg.detector,
             "encoder_context_s":      do_cfg.encoder_context_duration,
+            "auto_quality":           bool(getattr(do_cfg, "auto_quality", False)),
+            "tail_percentile":        float(getattr(do_cfg, "tail_percentile", 1.0)),
+            "tail_min_vmaf":          float(getattr(do_cfg, "tail_min_vmaf", 95.0)),
+            "plateau_slope":          float(getattr(do_cfg, "plateau_slope", 0.05)),
+            "crf_range":              list(getattr(do_cfg, "crf_range", (10, 44))),
+            "crf_search":             getattr(do_cfg, "crf_search", "none"),
+            "training_anchor_step":   int(getattr(do_cfg, "training_anchor_step", 6)),
         }
 
     # ── Per-chunk summary ─────────────────────────────────────────────────────
@@ -143,6 +150,15 @@ def build_run_manifest(
                 "duration_s":   round(cr.chunk.duration, 4),
                 "frames":       cr.chunk.frame_count,
                 "optimal_crf":  cr.optimal.crf if cr.optimal else None,
+                "effective_target_vmaf": (
+                    round(cr.optimal.vmaf, 4)
+                    if cr.optimal and cr.optimal.vmaf is not None else None
+                ),
+                "vmaf_p1":      (
+                    round(cr.optimal.vmaf_p1, 4)
+                    if cr.optimal and getattr(cr.optimal, "vmaf_p1", None) is not None
+                    else None
+                ),
                 "bitrate_kbps": round(cr.bitrate_kbps, 1),
                 "vmaf":         round(cr.vmaf, 4) if cr.vmaf is not None else None,
                 "psnr":         round(cr.psnr, 4) if cr.psnr is not None else None,
