@@ -76,6 +76,26 @@ class CliParserTest(unittest.TestCase):
         self.assertEqual(args.reuse_training_data, "JUFE-622-LTX")
         self.assertEqual(args.vmaf_target, 95.0)
 
+    def test_crfs_range_and_step_syntax(self):
+        parse = lambda crfs: pipeline.build_parser().parse_args(
+            ["input.mp4", "--crfs", *crfs]
+        ).crfs
+        self.assertEqual(parse(["24-30:2"]), [24, 26, 28, 30])
+        self.assertEqual(parse(["24-27"]), [24, 25, 26, 27])
+        self.assertEqual(parse(["24:30:3"]), [24, 27, 30])
+        self.assertEqual(parse(["24-30:2", "40", "42"]), [24, 26, 28, 30, 40, 42])
+        self.assertEqual(parse(["28"]), [28])
+        for bad in (["24-30:0"], ["24-30:-2"], ["abc"], ["24-"], ["30-28:2"]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    parse(bad)
+        args = pipeline.build_parser().parse_args([
+            "--add-training-data", "JUFE-622-LTX",
+            "--crfs", "26-30:2",
+            "--training-data", "data.jsonl",
+        ])
+        self.assertEqual(args.crfs, [26, 28, 30])
+
     def test_ladder_defaults(self):
         args = ladder.build_parser().parse_args(["src.mp4", "--model", "model.json"])
         self.assertEqual(args.source, "src.mp4")

@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import re
 from pathlib import Path
 
 from ..models import DynamicOptimizerConfig, EvalConfig, QualityResult
@@ -37,6 +38,52 @@ from ..utils.power import AFTER_COMPLETE_CHOICES, schedule_after_complete
 
 log = logging.getLogger(__name__)
 
+_CRF_RANGE_RE = re.compile(r"(\d+)\s*-\s*(\d+)(?::(\d+))?")
+_CRF_SLICE_RE = re.compile(r"(\d+):(\d+)(?::(\d+))?")
+
+
+def expand_crf_spec(tokens) -> list:
+    """Expand --crfs tokens into a flat list of ints.
+
+    Each token is either a plain integer or an inclusive range:
+    START-END[:STEP] or START:END[:STEP] (STEP defaults to 1).
+    """
+    values = []
+    for token in tokens:
+        text = str(token).strip()
+        match = _CRF_RANGE_RE.fullmatch(text) or _CRF_SLICE_RE.fullmatch(text)
+        if match:
+            start, end = int(match.group(1)), int(match.group(2))
+            step = int(match.group(3)) if match.group(3) else 1
+            if step <= 0:
+                raise ValueError(f"invalid CRF step in '{token}' (must be > 0)")
+            if start > end:
+                raise ValueError(f"invalid CRF range '{token}' (start > end)")
+            values.extend(range(start, end + 1, step))
+            continue
+        try:
+            values.append(int(text))
+        except ValueError:
+            raise ValueError(
+                f"invalid CRF value '{token}' "
+                "(expected an integer or START-END[:STEP])"
+            ) from None
+    return values
+
+
+class CrfSpecAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        tokens = values if isinstance(values, (list, tuple)) else [values]
+        try:
+            expanded = expand_crf_spec(tokens)
+        except ValueError as exc:
+            parser.error(f"argument {option_string}: {exc}")
+        existing = list(getattr(namespace, self.dest, None) or [])
+        for value in expanded:
+            if value not in existing:
+                existing.append(value)
+        setattr(namespace, self.dest, existing)
+
 
 def build_parser(prog=None) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -61,8 +108,11 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
     p.add_argument("--bitrates", nargs="+", type=float,
                    default=[200, 500, 1000, 2000, 4000, 8000],
                    metavar="KBPS", help="Bitrate sweep values in kbps")
-    p.add_argument("--crfs", nargs="+", type=int, default=[],
-                   metavar="CRF", help="CRF sweep values (overrides --bitrates)")
+    p.add_argument("--crfs", nargs="+", default=[], metavar="CRF",
+                   action=CrfSpecAction,
+                   help="CRF sweep values (overrides --bitrates). Accepts plain "
+                        "integers and inclusive ranges START-END[:STEP] (or "
+                        "START:END[:STEP]), e.g. '--crfs 24-36:2 40'")
     p.add_argument("--no-vmaf", action="store_true", help="Disable VMAF")
     p.add_argument("--no-psnr", action="store_true", help="Disable PSNR")
     p.add_argument("--ssim", action=argparse.BooleanOptionalAction, default=False,
