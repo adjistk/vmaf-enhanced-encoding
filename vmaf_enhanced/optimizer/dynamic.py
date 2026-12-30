@@ -121,6 +121,17 @@ def _process_chunk(
         logical_frame_count=sweep_frame_count,
     )
 
+    if do_cfg.training_sweep_only:
+        # 仅导出训练数据：跳过最优选择、最终编码、最终质量测量与拼接
+        safe_remove(sweep_ref)
+        return ChunkOptimResult(
+            chunk=chunk,
+            sweep_results=sweep,
+            optimal=None,
+            final_encoded_path="",
+            bitrate_kbps=0.0,
+        )
+
     optimal = select_optimal(sweep, do_cfg)
 
     if optimal:
@@ -332,15 +343,20 @@ def run_dynamic_optimizer(
 
     chunk_results.sort(key=lambda cr: cr.chunk.index)
 
-    # ── 4. Aggregate metrics (frame-count weighted) ───────────────────────────
-    agg = aggregate_metrics_do(chunk_results)
-    log.info("Aggregate  VMAF=%.2f  PSNR=%s  BR=%.0f kbps",
-             agg["vmaf"] or 0.0,
-             f"{agg['psnr']:.2f}" if agg["psnr"] else "N/A",
-             agg["bitrate_kbps"])
+    if do_cfg.training_sweep_only:
+        # 仅导出训练数据：没有最终编码，无需聚合指标或拼接成片
+        agg = {"vmaf": None, "psnr": None, "bitrate_kbps": 0.0}
+        final_path = ""
+    else:
+        # ── 4. Aggregate metrics (frame-count weighted) ───────────────────────
+        agg = aggregate_metrics_do(chunk_results)
+        log.info("Aggregate  VMAF=%.2f  PSNR=%s  BR=%.0f kbps",
+                 agg["vmaf"] or 0.0,
+                 f"{agg['psnr']:.2f}" if agg["psnr"] else "N/A",
+                 agg["bitrate_kbps"])
 
-    # ── 5. Concatenate final chunks ───────────────────────────────────────────
-    final_path = assemble_final_chunks(cfg, do_cfg, chunk_results)
+        # ── 5. Concatenate final chunks ───────────────────────────────────────
+        final_path = assemble_final_chunks(cfg, do_cfg, chunk_results)
 
     return DynamicOptimizerResult(
         chunk_results=chunk_results,

@@ -9,13 +9,19 @@ eval_output_*/
 results/
 ladder_output/
 graphs/
-output/
 out/
+# Ignore task/intermediate output contents under output/,
+# but allow training data and model files directly under output/ (see below)
+output/*
 
 # Training data (large, generated)
 records.jsonl
 records_test.jsonl
 *.jsonl
+
+# Track training data and model files directly under output/
+!output/*.jsonl
+!output/*.json
 
 # Source video files
 *.mov

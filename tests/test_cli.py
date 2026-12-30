@@ -32,6 +32,7 @@ class CliParserTest(unittest.TestCase):
         self.assertIsNone(args.hw_encoder_jobs)
         self.assertFalse(args.dynamic_optimizer)
         self.assertFalse(args.validate)
+        self.assertFalse(args.training_sweep_only)
 
     def test_hw_encoder_jobs_defaults_by_backend(self):
         for hw in ("videotoolbox", "none", "nvenc", "qsv", "amf", ""):
@@ -53,6 +54,27 @@ class CliParserTest(unittest.TestCase):
         self.assertEqual(args.vmaf_target, 95.0)
         self.assertEqual(args.detector, "pyscenedetect")
         self.assertEqual(args.jobs, 4)
+        args = pipeline.build_parser().parse_args([
+            "input.mp4", "--dynamic-optimizer",
+            "--export-training-data", "data.jsonl", "--training-sweep-only",
+        ])
+        self.assertTrue(args.training_sweep_only)
+        args = pipeline.build_parser().parse_args([
+            "--add-training-data", "output/JUFE-622-LTX",
+            "--crfs", "28", "30",
+            "--training-data", "data.jsonl",
+        ])
+        self.assertEqual(args.reference, "")
+        self.assertEqual(args.add_training_data, "output/JUFE-622-LTX")
+        self.assertEqual(args.crfs, [28, 30])
+        self.assertEqual(args.training_data, "data.jsonl")
+        args = pipeline.build_parser().parse_args([
+            "--reuse-training-data", "JUFE-622-LTX",
+            "--vmaf-target", "95",
+            "--training-data", "data.jsonl",
+        ])
+        self.assertEqual(args.reuse_training_data, "JUFE-622-LTX")
+        self.assertEqual(args.vmaf_target, 95.0)
 
     def test_ladder_defaults(self):
         args = ladder.build_parser().parse_args(["src.mp4", "--model", "model.json"])

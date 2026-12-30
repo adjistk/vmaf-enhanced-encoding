@@ -12,6 +12,8 @@ except ImportError:
     np = None
     HAS_NUMPY = False
 
+from .training_data import consolidate_training_records
+
 log = logging.getLogger(__name__)
 
 # Standard FFmpeg default CRF (used as a last-resort fallback in learned controller)
@@ -52,7 +54,10 @@ class RDCurveModel:
         """
         Fit curve models from records loaded from a training JSONL file.
         Each record must have 'features' and 'sweep' keys (as written by
-        export_training_data). Requires numpy.
+        export_training_data). The optional 'task' field identifies the source
+        task; records for the same task + chunk are merged (union of sweep
+        points) before fitting so supplemental/add-training-data runs never
+        duplicate a chunk. Requires numpy.
 
         VMAF(CRF) model (quadratic):
             VMAF(CRF)  ≈ a + b·CRF + e·CRF²
@@ -74,6 +79,9 @@ class RDCurveModel:
             raise RuntimeError(
                 "numpy is required for RDCurveModel.fit().  pip install numpy"
             )
+
+        # 同一 task + chunk 的补充扫描记录先合并 sweep 点，避免重复加权
+        training_records = consolidate_training_records(training_records)
 
         per_chunk: list[dict] = []
         for rec in training_records:

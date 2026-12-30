@@ -1,0 +1,120 @@
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from vmaf_enhanced.models import (
+    ChunkInfo,
+    DynamicOptimizerConfig,
+    EvalConfig,
+    QualityResult,
+)
+from vmaf_enhanced.optimizer import reuse
+
+
+def _entry_with_two_chunks():
+    def sweep(high_crf_vmaf, low_crf_vmaf):
+        return [
+            {"crf": 30, "bitrate_kbps": 700.0, "vmaf": low_crf_vmaf},
+            {"crf": 40, "bitrate_kbps": 500.0, "vmaf": high_crf_vmaf},
+        ]
+    return {
+        "task": "TASK-A",
+        "config": {},
+        "chunks": [
+            {
+                "features": {
+                    "chunk_index": 0, "start_time": 0.0, "end_time": 5.0,
+                    "duration": 5.0, "frame_count": 150,
+                },
+                "sweep": sweep(96.0, 98.0),
+            },
+            {
+                "features": {
+                    "chunk_index": 1, "start_time": 5.0, "end_time": 10.0,
+                    "duration": 5.0, "frame_count": 150,
+                },
+                "sweep": sweep(94.0, 97.0),
+            },
+        ],
+    }
+
+
+class ReuseSelectionTest(unittest.TestCase):
+    def test_select_uses_lowest_bitrate_point_meeting_target(self):
+        entry = _entry_with_two_chunks()
+        sweep0 = entry["chunks"][0]["sweep"]
+        point, met = reuse.select_optimal_from_sweep(sweep0, 95.0)
+        self.assertTrue(met)
+        self.assertEqual(point["crf"], 40)   # lower bitrate meets 95
+
+        point, met = reuse.select_optimal_from_sweep(sweep0, 97.0)
+        self.assertTrue(met)
+        self.assertEqual(point["crf"], 30)   # only CRF 30 reaches 97
+
+    def test_select_falls_back_to_best_vmaf_when_target_unreachable(self):
+        sweep1 = _entry_with_two_chunks()["chunks"][1]["sweep"]
+        point, met = reuse.select_optimal_from_sweep(sweep1, 99.0)
+        self.assertFalse(met)
+        self.assertEqual(point["crf"], 30)   # highest stored VMAF
+
+    def test_validated_chunk_boundaries(self):
+        entry = _entry_with_two_chunks()
+        starts = reuse._validated_chunk_boundaries(
+            entry, {"fps": 30.0, "total_frames": 300}
+        )
+        self.assertEqual(starts, [0, 150])
+        with self.assertRaises(ValueError):
+            reuse._validated_chunk_boundaries(
+                entry, {"fps": 30.0, "total_frames": 400}
+            )
+
+    def test_controller_encodes_once_per_chunk_at_selected_crf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "src.mp4")
+            with open(src, "w") as f:
+                f.write("src")
+            entry = _entry_with_two_chunks()
+            cfg = EvalConfig(
+                reference=src, output_dir=os.path.join(tmp, "out"),
+                crfs=[30, 40], ffmpeg_path="ffmpeg",
+            )
+            do_cfg = DynamicOptimizerConfig(
+                vmaf_target=95.0, chunk_dir=os.path.join(tmp, "out", "chunks"),
+            )
+            chunks = [
+                ChunkInfo(index=0, start_frame=0, end_frame=150, fps=30.0),
+                ChunkInfo(index=1, start_frame=150, end_frame=300, fps=30.0),
+            ]
+            encoded = []
+
+            def fake_encode(chunk, optimal, cfg, do_cfg):
+                encoded.append((chunk.index, optimal.crf))
+                path = os.path.join(tmp, f"chunk_{chunk.index}.mp4")
+                with open(path, "w") as f:
+                    f.write("x")
+                return path
+
+            with mock.patch.object(reuse, "setup_run_dirs"), \
+                 mock.patch.object(reuse, "init_run_config"), \
+                 mock.patch.object(reuse, "get_keyframe_frames", return_value=[]), \
+                 mock.patch.object(reuse, "_validated_chunk_boundaries", return_value=[0, 150]), \
+                 mock.patch.object(reuse, "build_chunks", return_value=chunks), \
+                 mock.patch.object(reuse, "encode_chunk_final", side_effect=fake_encode), \
+                 mock.patch.object(reuse, "run_ffmpeg_metrics",
+                                   return_value={"vmaf": 96.5, "psnr": 45.0}), \
+                 mock.patch.object(reuse, "probe_bitrate", return_value=600.0), \
+                 mock.patch.object(reuse, "assemble_final_chunks", return_value="final.mp4"):
+                result = reuse.run_reuse_training_data_controller(
+                    cfg, do_cfg, entry, 95.0
+                )
+
+            # chunk 0 -> CRF 40 (VMAF 96), chunk 1 -> CRF 40 (VMAF 94 < 95 -> best VMAF CRF 30)
+            self.assertEqual(encoded, [(0, 40), (1, 30)])
+            self.assertEqual([cr.optimal.crf for cr in result.chunk_results], [40, 30])
+            self.assertEqual(result.final_video_path, "final.mp4")
+            self.assertAlmostEqual(result.aggregate_vmaf, 96.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

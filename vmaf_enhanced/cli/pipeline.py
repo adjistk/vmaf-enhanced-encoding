@@ -14,13 +14,23 @@ from ..optimizer.dynamic import run_dynamic_optimizer
 from ..optimizer.learned import run_learned_controller
 from ..optimizer.model import HAS_NUMPY, RDCurveModel
 from ..optimizer.pipeline import run_pipeline
-from ..optimizer.training_data import export_training_data
+from ..optimizer.training_data import (
+    export_training_data,
+    load_training_records,
+    task_config_from_manifest,
+)
+from .add_training_data import run_add_training_data
+from .reuse_training_data import run_reuse_training_data
 from ..reporting.csv_export import (
     export_chunk_csv,
     export_csv,
     export_prediction_accuracy_csv,
 )
-from ..reporting.manifest import write_run_manifest
+from ..reporting.manifest import (
+    build_run_manifest,
+    save_run_manifest,
+    write_run_manifest,
+)
 from ..reporting.plots import plot_rd_curves, plot_temporal
 from ..source.validation import validate_source
 from ..utils.power import AFTER_COMPLETE_CHOICES, schedule_after_complete
@@ -34,7 +44,9 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
         description="Video quality evaluation pipeline (VMAF, PSNR, SSIM, AVQT) with RD-curve graphs",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("reference", help="Path to reference (original) video file")
+    p.add_argument("reference", nargs="?", default="",
+                   help="Path to reference (original) video file. Not used in "
+                        "--train-model / --add-training-data modes.")
     p.add_argument("-o", "--output-dir", default="./eval_output",
                    help="Directory for outputs")
     p.add_argument("--validate", action="store_true",
@@ -162,6 +174,17 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                     help="After a --dynamic-optimizer run, export oracle training data to this "
                          "JSON Lines file. Each line contains {features, sweep, optimal_crf, …} "
                          "for one chunk. Accumulate across titles, then train with --train-model.")
+    do.add_argument("--training-sweep-only", action="store_true",
+                    help="With --dynamic-optimizer --export-training-data: run only the "
+                         "per-chunk sweep and feature extraction, then export training "
+                         "records. Skips optimal selection, per-chunk final encode, final "
+                         "quality measurement, and final concat.")
+    do.add_argument("--add-training-data", default="", metavar="TASK",
+                    help="添加训练数据模式: TASK is an existing task name stored in "
+                         "--training-data (legacy fallback: output/<task>/run_manifest.json). "
+                         "Reuses that task's source + encoding parameters from its "
+                         "config block, runs a sweep-only pass for --crfs, and merges "
+                         "the records into --training-data under that task.")
 
     # ── Learned Encoding Controller ───────────────────────────────────────────
     lc = p.add_argument_group(
@@ -176,7 +199,14 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                          "Requires numpy.  Example: --train-model model.json --training-data records.jsonl")
     lc.add_argument("--training-data", default="", metavar="JSONL_PATH",
                     help="JSON Lines file produced by one or more --export-training-data runs. "
-                         "Required when using --train-model.")
+                         "Required when using --train-model, --add-training-data, or "
+                         "--reuse-training-data.")
+    lc.add_argument("--reuse-training-data", default="", metavar="TASK",
+                    help="复用训练数据直接编码: TASK is a task name stored in "
+                         "--training-data. Reuses its config and stored per-chunk "
+                         "VMAF sweeps to pick the best stored CRF for --vmaf-target "
+                         "and encode each chunk once (no sweep). Reference positional "
+                         "is not used.")
     lc.add_argument("--model-path", default="", metavar="JSON_PATH",
                     help="Path to a trained RDCurveModel JSON (from --train-model). "
                          "Activates predict mode: one encode per chunk instead of a full CRF sweep.")
@@ -190,6 +220,50 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
 
 def main(argv=None):
     args = build_parser(prog="python -m vmaf_enhanced pipeline").parse_args(argv)
+
+    # ── Add-training-data mode ────────────────────────────────────────────────
+    # python pipeline.py --add-training-data output/JUFE-622-LTX --crfs 28 30 \
+    #     --training-data output/data_nvenc_1080p.jsonl
+    if args.add_training_data:
+        if args.train_model or args.model_path or args.dynamic_optimizer:
+            log.error("--add-training-data cannot be combined with --train-model / "
+                      "--model-path / --dynamic-optimizer")
+            return
+        if not args.crfs:
+            log.error("--add-training-data requires --crfs (new CRF values to add)")
+            return
+        data_path = args.training_data or args.export_training_data
+        if not data_path:
+            log.error("--add-training-data requires --training-data <jsonl_path>")
+            return
+        args.training_data = data_path
+        ffmpeg_path = resolve_ffmpeg_path(args.ffmpeg)
+        ffprobe_path = resolve_ffprobe_path(args.ffprobe, ffmpeg_path)
+        run_add_training_data(args, ffmpeg_path, ffprobe_path)
+        return
+
+    # ── Reuse-training-data mode ──────────────────────────────────────────────
+    # python pipeline.py --reuse-training-data JUFE-622-LTX --vmaf-target 95 \
+    #     --training-data output/data_nvenc_1080p.jsonl -o output/JUFE-622-LTX-target95
+    if args.reuse_training_data:
+        if args.train_model or args.model_path or args.dynamic_optimizer:
+            log.error("--reuse-training-data cannot be combined with --train-model / "
+                      "--model-path / --dynamic-optimizer")
+            return
+        if not args.training_data:
+            log.error("--reuse-training-data requires --training-data <jsonl_path>")
+            return
+        ffmpeg_path = resolve_ffmpeg_path(args.ffmpeg)
+        ffprobe_path = resolve_ffprobe_path(args.ffprobe, ffmpeg_path)
+        run_reuse_training_data(args, ffmpeg_path, ffprobe_path)
+        return
+
+    if not args.reference:
+        log.error("reference video path is required")
+        return
+    if args.training_sweep_only and not (args.dynamic_optimizer and args.export_training_data):
+        log.error("--training-sweep-only requires --dynamic-optimizer and --export-training-data")
+        return
     if args.hw_encoder_jobs is None:
         args.hw_encoder_jobs = default_hw_encoder_jobs(args.hw_accel)
     else:
@@ -242,17 +316,16 @@ def main(argv=None):
             log.error("--train-model requires numpy.  pip install numpy")
             return
         log.info("=== Training RDCurveModel from %s ===", args.training_data)
-        records = []
         try:
-            with open(args.training_data) as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        records.append(json.loads(line))
-        except OSError as e:
+            records = load_training_records(args.training_data)
+        except (OSError, ValueError) as e:
             log.error("Could not read training data %s: %s", args.training_data, e)
             return
-        log.info("  Loaded %d training records", len(records))
+        task_counts = {}
+        for rec in records:
+            task = rec.get("task") or "(untagged)"
+            task_counts[task] = task_counts.get(task, 0) + 1
+        log.info("  Loaded %d training records  tasks=%s", len(records), task_counts)
         model = RDCurveModel()
         try:
             model.fit(records)
@@ -300,9 +373,10 @@ def main(argv=None):
             vmaf_target=args.vmaf_target,
             optimize_mode=args.optimize_mode,
             detector=args.detector,
-            no_concat=args.no_concat,
+            no_concat=args.no_concat or args.training_sweep_only,
             encoder_context_duration=args.encoder_context,
             export_training_data=bool(args.export_training_data),
+            training_sweep_only=bool(args.training_sweep_only),
         )
 
     # ── Learned Controller mode (predict — no full CRF sweep) ─────────────────
@@ -365,9 +439,19 @@ def main(argv=None):
         chunk_csv = os.path.join(cfg.output_dir, "chunks_results.csv")
         export_chunk_csv(do_result.chunk_results, chunk_csv)
 
-        # Optionally export oracle training records
+        manifest = build_run_manifest(
+            cfg, args, mode="dynamic_optimizer",
+            do_cfg=do_cfg, chunk_results=do_result.chunk_results,
+        )
+
+        # Optionally export oracle training records (embed task config from manifest)
         if args.export_training_data:
-            export_training_data(do_result.chunk_results, args.export_training_data)
+            task_name = os.path.basename(os.path.normpath(cfg.output_dir))
+            export_training_data(
+                do_result.chunk_results, args.export_training_data,
+                task=task_name,
+                task_config=task_config_from_manifest(manifest),
+            )
 
         # Build a synthetic aggregate QualityResult so existing CSV + plots still work
         agg_result = QualityResult(
@@ -379,9 +463,7 @@ def main(argv=None):
         )
         export_csv([agg_result], os.path.join(cfg.output_dir, "results.csv"))
 
-        write_run_manifest(cfg, args, mode="dynamic_optimizer",
-                           do_cfg=do_cfg,
-                           chunk_results=do_result.chunk_results)
+        save_run_manifest(cfg, manifest)
 
         log.info("=== Dynamic Optimizer complete. Outputs in %s ===", cfg.output_dir)
         if do_result.final_video_path:

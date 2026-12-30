@@ -149,6 +149,7 @@ class DynamicOptimizerConfig:
     no_concat: bool = False            # skip final FFmpeg concat step
     encoder_context_duration: float = 2.0  # seconds of pre-roll context for encoder look-ahead (0 = disabled)
     export_training_data: bool = False  # extract per-chunk features only when training data is requested
+    training_sweep_only: bool = False  # sweep + features only; skip final encode, final metrics, concat
     chunk_dir: str = ""                # populated at runtime (output_dir/chunks)
 
 

@@ -11,6 +11,7 @@ from vmaf_enhanced.models import (
     ChunkOptimResult,
     DynamicOptimizerConfig,
     EvalConfig,
+    QualityResult,
 )
 from vmaf_enhanced.optimizer import dynamic
 from vmaf_enhanced.source.features import (
@@ -122,6 +123,31 @@ class PostProcessFeaturesTest(unittest.TestCase):
             extract.assert_called_once_with(chunk, cfg)
             self.assertEqual(cr.features["si"], 1.0)
             self.assertAlmostEqual(cr.vmaf, 95.0)
+
+
+class TrainingSweepOnlyTest(unittest.TestCase):
+    def test_process_chunk_skips_final_encode_and_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "source.mp4")
+            chunk = ChunkInfo(index=0, start_frame=0, end_frame=30, fps=30.0,
+                              source_path=src)
+            cfg = EvalConfig(reference=src, ffmpeg_path="ffmpeg")
+            do_cfg = DynamicOptimizerConfig(
+                chunk_dir=tmp, export_training_data=True, training_sweep_only=True,
+            )
+            sweep = [
+                QualityResult(label="crf28", bitrate_kbps=100.0, crf=28, vmaf=96.0),
+                QualityResult(label="crf30", bitrate_kbps=80.0, crf=30, vmaf=95.0),
+            ]
+            with mock.patch.object(dynamic, "split_chunk", return_value=True), \
+                 mock.patch.object(dynamic, "probe_frame_count", return_value=30), \
+                 mock.patch.object(dynamic, "run_pipeline", return_value=sweep), \
+                 mock.patch.object(dynamic, "encode_chunk_final") as final_encode:
+                cr = dynamic._process_chunk(chunk, cfg, do_cfg)
+            final_encode.assert_not_called()
+            self.assertEqual(cr.sweep_results, sweep)
+            self.assertIsNone(cr.optimal)
+            self.assertEqual(cr.final_encoded_path, "")
 
 
 if __name__ == "__main__":

@@ -25,16 +25,16 @@ def get_git_hash() -> str:
         return ""
 
 
-def write_run_manifest(
+def build_run_manifest(
     cfg: EvalConfig,
     args_namespace,
     mode: str,
     do_cfg=None,
     chunk_results=None,
     warnings: list = None,
-) -> str:
+) -> dict:
     """
-    Write a run_manifest.json alongside the results CSV.
+    Build the run manifest dictionary (does not write to disk).
 
     Records everything needed to reproduce or audit this run:
       - Exact command line arguments
@@ -45,14 +45,9 @@ def write_run_manifest(
       - Per-chunk summary (dynamic optimizer mode only)
       - Any quality warnings (VMAF suspiciously low, etc.)
       - Timestamp and git hash
-
-    Returns the path to the written manifest file.
     """
     import datetime
     import sys
-
-    os.makedirs(cfg.output_dir, exist_ok=True)
-    manifest_path = os.path.join(cfg.output_dir, "run_manifest.json")
 
     # ── Source metadata ───────────────────────────────────────────────────────
     meta = cfg.color_meta or {}
@@ -186,15 +181,37 @@ def write_run_manifest(
         "output_dir":        os.path.abspath(cfg.output_dir),
     }
 
+    return manifest
+
+
+def save_run_manifest(cfg: EvalConfig, manifest: dict) -> str:
+    """Write a pre-built manifest dictionary to cfg.output_dir/run_manifest.json."""
+    os.makedirs(cfg.output_dir, exist_ok=True)
+    manifest_path = os.path.join(cfg.output_dir, "run_manifest.json")
     with open(manifest_path, "w") as f:
         json.dump(manifest, f, indent=2)
 
     log.info("Run manifest → %s", manifest_path)
 
-    # Surface warnings prominently
+    quality_warnings = manifest.get("quality_warnings") or []
     if quality_warnings:
         log.warning("=== QUALITY WARNINGS ===")
         for w in quality_warnings:
             log.warning("  ⚠  %s", w)
-
     return manifest_path
+
+
+def write_run_manifest(
+    cfg: EvalConfig,
+    args_namespace,
+    mode: str,
+    do_cfg=None,
+    chunk_results=None,
+    warnings: list = None,
+) -> str:
+    """Build and write run_manifest.json alongside the results CSV."""
+    manifest = build_run_manifest(
+        cfg, args_namespace, mode, do_cfg=do_cfg,
+        chunk_results=chunk_results, warnings=warnings,
+    )
+    return save_run_manifest(cfg, manifest)
