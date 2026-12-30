@@ -1,12 +1,16 @@
 """CLI parser defaults and command dispatch checks."""
 
+import json
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 from vmaf_enhanced.cli import ladder, pipeline, plot_rd
 from vmaf_enhanced.ffmpeg.resources import default_hw_encoder_jobs
+from vmaf_enhanced.utils import power
 from vmaf_enhanced.utils.power import build_power_command, schedule_after_complete
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -110,6 +114,41 @@ class CliParserTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_power_command("reboot", 60, system="Linux")
         self.assertIsNone(schedule_after_complete("none"))
+        with mock.patch.object(power.platform, "system", return_value="Windows"), \
+                mock.patch.object(power, "_write_state"), \
+                mock.patch.object(power.subprocess, "Popen",
+                                  return_value=mock.Mock(pid=123)) as popen:
+            schedule_after_complete("sleep")
+        flags = popen.call_args.kwargs["creationflags"]
+        self.assertTrue(flags & subprocess.CREATE_NO_WINDOW)
+        self.assertFalse(flags & subprocess.DETACHED_PROCESS)
+
+    def test_cancel_after_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = pathlib.Path(tmp) / "pending_power.json"
+            with mock.patch.object(power, "_state_path", return_value=state):
+                cancelled, _ = power.cancel_after_complete()
+                self.assertFalse(cancelled)
+
+                # Windows shutdown: cancel delegates to `shutdown /a`
+                state.write_text(json.dumps({"action": "shutdown", "method": "shutdown"}))
+                with mock.patch.object(power.platform, "system", return_value="Windows"), \
+                        mock.patch.object(power.subprocess, "run",
+                                          return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                    cancelled, _ = power.cancel_after_complete()
+                self.assertTrue(cancelled)
+                self.assertFalse(state.exists())
+
+                # Process-based sleep: cancel kills the verified scheduled process
+                state.write_text(json.dumps({
+                    "action": "sleep", "method": "process", "pid": 4242,
+                }))
+                with mock.patch.object(power.platform, "system", return_value="Windows"), \
+                        mock.patch.object(power.subprocess, "run",
+                                          return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                    cancelled, _ = power.cancel_after_complete()
+                self.assertTrue(cancelled)
+                self.assertFalse(state.exists())
 
     def test_plot_rd_defaults(self):
         args = plot_rd.build_parser().parse_args(["results.csv"])
@@ -125,6 +164,7 @@ class CliParserTest(unittest.TestCase):
             ["pipeline", "--help"],
             ["ladder", "--help"],
             ["plot-rd", "--help"],
+            ["cancel", "--help"],
         ]
         for cmd in commands:
             with self.subTest(cmd=cmd):

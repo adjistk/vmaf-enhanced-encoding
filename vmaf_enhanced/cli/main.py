@@ -3,7 +3,7 @@
 import sys
 
 from ..utils.logging import configure_logging
-from . import ladder, pipeline, plot_rd
+from . import cancel, ladder, pipeline, plot_rd
 
 ROOT_HELP = """usage: python -m vmaf_enhanced <command> [options]
 
@@ -13,6 +13,7 @@ commands:
   pipeline   Video quality evaluation pipeline (sweep / dynamic optimizer / learned controller)
   ladder     Content-adaptive ABR bitrate ladder generator
   plot-rd    Generate RD-curve graphs from results CSV files
+  cancel     Cancel a pending --after-complete shutdown or sleep
 
 Run ``python -m vmaf_enhanced <command> --help`` for command options.
 """
@@ -21,6 +22,7 @@ COMMANDS = {
     "pipeline": pipeline.main,
     "ladder": ladder.main,
     "plot-rd": plot_rd.main,
+    "cancel": cancel.main,
 }
 
 
