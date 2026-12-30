@@ -11,6 +11,39 @@ def is_hw_encoder(encoder: str) -> bool:
     return (encoder or "").endswith(("_nvenc", "_qsv", "_amf", "_videotoolbox"))
 
 
+# Maximum encoder lanes per FFmpeg process for hardware encoders.  NVENC has a
+# driver-level concurrent session ceiling (~11 measured on consumer GPUs) and
+# wider in-loop CUDA VMAF sweeps have been observed failing; 8 lanes per batch
+# stays safely below the ceiling while keeping decode sharing effective.
+MAX_HW_LANES_PER_BATCH = 8
+
+
+def max_hw_lanes_per_batch(cfg: "EvalConfig", encoder: str) -> int:
+    """Return the lane limit for one hardware-encoder FFmpeg process.
+
+    Software encoders return 0 (no batching).  NVENC also respects a lower
+    configured --hw-encoder-sessions value so a user-imposed session cap is
+    not exceeded by a single multi-lane process.
+    """
+    if not is_hw_encoder(encoder):
+        return 0
+    if (getattr(cfg, "hw_accel", "") or "") == "nvenc":
+        configured = int(
+            getattr(cfg, "hw_encoder_sessions", MAX_HW_LANES_PER_BATCH)
+            or MAX_HW_LANES_PER_BATCH
+        )
+        return max(1, min(configured, MAX_HW_LANES_PER_BATCH))
+    return MAX_HW_LANES_PER_BATCH
+
+
+def split_lane_batches(cfg: "EvalConfig", encoder: str, lanes: list) -> list:
+    """Split lanes into sequential batches sized for hardware encoder limits."""
+    limit = max_hw_lanes_per_batch(cfg, encoder)
+    if limit <= 0 or len(lanes) <= limit:
+        return [list(lanes)]
+    return [list(lanes[i:i + limit]) for i in range(0, len(lanes), limit)]
+
+
 def default_hw_encoder_jobs(hw_accel: str) -> int:
     """Default concurrent hardware-encoder processes for a backend.
 

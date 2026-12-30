@@ -1,7 +1,10 @@
 """Encoder selection and FFmpeg flag construction tests."""
 
 import unittest
+from unittest import mock
 
+from vmaf_enhanced.encoding import multilane
+from vmaf_enhanced.encoding.multilane import LaneSpec
 from vmaf_enhanced.encoding.options import (
     build_color_flags,
     container_tag_flags,
@@ -93,6 +96,54 @@ class EncodingOptionsTest(unittest.TestCase):
             container_tag_flags("libx265", "hevc_nvenc"), ["-tag:v", "hvc1"]
         )
         self.assertEqual(container_tag_flags("libx264", "libx264"), [])
+
+    def test_hw_lane_batch_limits(self):
+        from vmaf_enhanced.ffmpeg.resources import (
+            split_lane_batches,
+            max_hw_lanes_per_batch,
+        )
+        from vmaf_enhanced.models import EvalConfig
+
+        cfg = EvalConfig(reference="in.mp4", codec="libsvtav1", hw_accel="nvenc")
+        self.assertEqual(max_hw_lanes_per_batch(cfg, "av1_nvenc"), 8)
+        cfg.hw_encoder_sessions = 4
+        self.assertEqual(max_hw_lanes_per_batch(cfg, "av1_nvenc"), 4)
+        cfg.hw_encoder_sessions = 16
+        self.assertEqual(max_hw_lanes_per_batch(cfg, "av1_nvenc"), 8)
+
+        sw = EvalConfig(reference="in.mp4", codec="libx264", hw_accel="none")
+        self.assertEqual(max_hw_lanes_per_batch(sw, "libx264"), 0)
+
+        lanes = [LaneSpec(crf=v, output_path=f"out_{v}.mp4") for v in range(18)]
+        cfg.hw_encoder_sessions = 8
+        batches = split_lane_batches(cfg, "av1_nvenc", lanes)
+        self.assertEqual([len(b) for b in batches], [8, 8, 2])
+        self.assertEqual([lane.crf for batch in batches for lane in batch],
+                         list(range(18)))
+        cfg.hw_encoder_sessions = 4
+        self.assertEqual([len(b) for b in split_lane_batches(cfg, "av1_nvenc", lanes)],
+                         [4, 4, 4, 4, 2])
+        self.assertEqual(split_lane_batches(sw, "libx264", lanes), [lanes])
+
+    def test_encode_multilane_batches_hardware_lanes(self):
+        from vmaf_enhanced.models import EvalConfig
+
+        cfg = EvalConfig(
+            reference="in.mp4", codec="libsvtav1",
+            hw_accel="nvenc", hw_encoder_sessions=8,
+        )
+        lanes = [LaneSpec(crf=v, output_path=f"out_{v}.mp4") for v in range(18)]
+        seen = []
+
+        def fake_batch(cfg_arg, batch, source_override=""):
+            seen.append([lane.crf for lane in batch])
+            return {lane.output_path: True for lane in batch}
+
+        with mock.patch.object(multilane, "_encode_multilane_batch", side_effect=fake_batch):
+            outcomes = multilane.encode_multilane(cfg, lanes)
+        self.assertEqual([len(batch) for batch in seen], [8, 8, 2])
+        self.assertEqual(len(outcomes), 18)
+        self.assertTrue(all(outcomes.values()))
 
     def test_hwaccel_flags(self):
         self.assertEqual(hwaccel_flags("none", "h264"), [])

@@ -12,7 +12,12 @@ from ..ffmpeg.binaries import ffmpeg_version_tuple
 from ..ffmpeg.filters import build_normalise_chain, filter_path
 from ..ffmpeg.process import run_ffmpeg_guarded
 from ..ffmpeg.probe import probe_bitrate, probe_window_bitrate
-from ..ffmpeg.resources import is_hw_encoder, thread_plan, vmaf_lane_plan
+from ..ffmpeg.resources import (
+    is_hw_encoder,
+    split_lane_batches,
+    thread_plan,
+    vmaf_lane_plan,
+)
 from ..metrics.filters import build_cpu_metric_filter_parts, build_window_filter
 from ..metrics.parsers import merge_stats_metrics
 from ..metrics.runner import run_ffmpeg_metrics
@@ -98,6 +103,36 @@ class LaneSpec:
 
 
 def encode_multilane(
+    cfg:    "EvalConfig",
+    lanes:  list,           # list[LaneSpec]
+    source_override: str = "",   # override cfg.reference (for chunk sweeps)
+) -> dict:
+    """Encode lanes, splitting into sequential batches for hardware encoders."""
+    if not lanes:
+        return {}
+    encoder = resolve_encoder(cfg.codec, cfg.hw_accel)
+    batches = split_lane_batches(cfg, encoder, lanes)
+    if len(batches) == 1:
+        return _encode_multilane_batch(cfg, lanes, source_override=source_override)
+    log.info(
+        "Hardware multi-lane encode: %d lanes exceed per-batch limit %d; "
+        "splitting into %d batches …",
+        len(lanes), len(batches[0]), len(batches),
+    )
+    outcomes = {}
+    for index, batch in enumerate(batches, 1):
+        log.info(
+            "Hardware multi-lane batch %d/%d: %d lanes [%s]",
+            index, len(batches), len(batch),
+            ", ".join(l.label for l in batch),
+        )
+        outcomes.update(
+            _encode_multilane_batch(cfg, batch, source_override=source_override)
+        )
+    return outcomes
+
+
+def _encode_multilane_batch(
     cfg:    "EvalConfig",
     lanes:  list,           # list[LaneSpec]
     source_override: str = "",   # override cfg.reference (for chunk sweeps)
@@ -282,6 +317,29 @@ def encode_multilane_with_vmaf(
     if not lanes:
         return {}
 
+    encoder = resolve_encoder(cfg.codec, cfg.hw_accel)
+    batches = split_lane_batches(cfg, encoder, lanes)
+    if len(batches) > 1:
+        log.info(
+            "Hardware multi-lane sweep: %d lanes exceed per-batch limit %d; "
+            "splitting into %d batches …",
+            len(lanes), len(batches[0]), len(batches),
+        )
+        outcomes = {}
+        for index, batch in enumerate(batches, 1):
+            log.info(
+                "Hardware multi-lane batch %d/%d: %d lanes [%s]",
+                index, len(batches), len(batch),
+                ", ".join(l.label for l in batch),
+            )
+            outcomes.update(encode_multilane_with_vmaf(
+                cfg, batch,
+                source_override=source_override,
+                logical_offset_frames=logical_offset_frames,
+                logical_frame_count=logical_frame_count,
+            ))
+        return outcomes
+
     def _measure_lanes_parallel() -> dict:
         """Encode multi-lane, then measure lanes in parallel FFmpeg processes.
 
@@ -339,7 +397,6 @@ def encode_multilane_with_vmaf(
 
     source  = source_override or cfg.reference
     hw      = cfg.hw_accel
-    encoder = resolve_encoder(cfg.codec, hw)
     n       = len(lanes)
     hdr     = cfg.hdr_vmaf_normalise
     normalise = build_normalise_chain()
