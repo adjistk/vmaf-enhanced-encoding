@@ -5,11 +5,15 @@ import logging
 import os
 
 from ..models import DynamicOptimizerConfig, EvalConfig
+from ..ffmpeg.probe import probe_color_metadata
 from ..encoding.options import validate_hw_accel_support
+from ..optimizer.common import setup_run_dirs
 from ..optimizer.dynamic import run_dynamic_optimizer
+from ..optimizer.reuse import build_chunks_from_training_entry
 from ..optimizer.training_data import (
     export_training_data,
     load_task_config,
+    load_task_entry,
     task_config_from_manifest,
 )
 from ..utils.power import schedule_after_complete
@@ -53,6 +57,13 @@ def configs_from_task_config(config: dict, crfs: list, output_dir: str,
     if force_pix_fmt == "auto":
         force_pix_fmt = ""
 
+    # 训练数据只记录 crf / bitrate_kbps / vmaf；sweep-only 模式无需 PSNR/SSIM/AVQT
+    enable_psnr = bool(metrics.get("psnr", True))
+    enable_ssim = bool(metrics.get("ssim", False))
+    enable_avqt = bool(metrics.get("avqt", False))
+    if training_sweep_only:
+        enable_psnr = enable_ssim = enable_avqt = False
+
     cfg = EvalConfig(
         reference=reference,
         output_dir=output_dir,
@@ -60,9 +71,9 @@ def configs_from_task_config(config: dict, crfs: list, output_dir: str,
         preset=ec.get("preset", "medium"),
         crfs=list(crfs),
         enable_vmaf=bool(metrics.get("vmaf", True)),
-        enable_psnr=bool(metrics.get("psnr", True)),
-        enable_ssim=bool(metrics.get("ssim", False)),
-        enable_avqt=bool(metrics.get("avqt", False)),
+        enable_psnr=enable_psnr,
+        enable_ssim=enable_ssim,
+        enable_avqt=enable_avqt,
         ffmpeg_path=ffmpeg_path,
         ffprobe_path=ffprobe_path,
         vmaf_model=vmaf_model,
@@ -101,6 +112,63 @@ def configs_from_task_config(config: dict, crfs: list, output_dir: str,
     return cfg, do_cfg
 
 
+def _missing_crfs(entry, crfs):
+    """Split requested CRFs into (missing, already_present).
+
+    A CRF counts as already present only when every stored chunk has a sweep
+    point for it with a measured VMAF; such points would be overwritten by a
+    redundant re-encode.
+    """
+    requested = list(dict.fromkeys(crfs))
+    if not entry or not entry.get("chunks"):
+        return requested, []
+    stored = entry.get("chunks") or []
+    missing, skipped = [], []
+    for crf in requested:
+        present_all = all(
+            any(
+                isinstance(p, dict)
+                and p.get("crf") == crf
+                and p.get("vmaf") is not None
+                for p in (chunk.get("sweep") or [])
+            )
+            for chunk in stored
+        )
+        (skipped if present_all else missing).append(crf)
+    return missing, skipped
+
+
+def _reuse_stored_layout(cfg, do_cfg, entry):
+    """Rebuild chunk layout + features from stored training data if valid.
+
+    Returns (chunks, features_by_chunk), or (None, None) to fall back to
+    normal shot detection and feature extraction.
+    """
+    if not entry or not entry.get("chunks"):
+        return None, None
+    had_color_meta = bool(cfg.color_meta)
+    try:
+        if not cfg.color_meta:
+            cfg.color_meta = probe_color_metadata(cfg)
+        setup_run_dirs(cfg, do_cfg)
+        chunks = build_chunks_from_training_entry(cfg, do_cfg, entry)
+    except Exception as exc:
+        if not had_color_meta:
+            cfg.color_meta = {}
+        log.warning(
+            "Could not reuse stored chunk layout (%s); falling back to shot detection.",
+            exc,
+        )
+        return None, None
+    features_by_chunk = {}
+    for chunk_entry in entry.get("chunks") or []:
+        feats = chunk_entry.get("features") or {}
+        idx = feats.get("chunk_index")
+        if isinstance(idx, int):
+            features_by_chunk[idx] = feats
+    return chunks, features_by_chunk
+
+
 def run_add_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
     task_arg = args.add_training_data
     task_name = os.path.basename(os.path.normpath(task_arg))
@@ -130,17 +198,31 @@ def run_add_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
         task_config = task_config_from_manifest(manifest)
         log.info("Task config source: legacy manifest %s", manifest_path)
 
+    entry = load_task_entry(args.training_data, task_name)
+    crfs, skipped_crfs = _missing_crfs(entry, args.crfs)
+    if skipped_crfs:
+        log.info(
+            "CRF(s) already present in all stored chunks, skipping: %s",
+            skipped_crfs,
+        )
+    if not crfs:
+        log.info(
+            "No new CRF to sweep for task %r (requested %s already stored in %s).",
+            task_name, list(dict.fromkeys(args.crfs)), args.training_data,
+        )
+        return
+
     if args.output_dir and args.output_dir != "./eval_output":
         output_dir = args.output_dir
     else:
-        crf_tag = "_".join(str(v) for v in sorted(set(args.crfs)))
+        crf_tag = "_".join(str(v) for v in sorted(set(crfs)))
         scratch_base = task_dir or os.path.dirname(os.path.abspath(args.training_data))
         output_dir = os.path.join(
             scratch_base, f"{task_name}_training_sweep_{crf_tag}"
         )
 
     cfg, do_cfg = configs_from_task_config(
-        task_config, args.crfs, output_dir, ffmpeg_path, ffprobe_path,
+        task_config, crfs, output_dir, ffmpeg_path, ffprobe_path,
     )
     if not cfg.reference or not os.path.exists(cfg.reference):
         log.error("Task source video not found: %r", cfg.reference)
@@ -161,14 +243,29 @@ def run_add_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
     log.info("Data file : %s", args.training_data)
     log.info("Work dir  : %s", output_dir)
 
-    do_result = run_dynamic_optimizer(cfg, do_cfg)
+    reused_chunks, features_by_chunk = _reuse_stored_layout(cfg, do_cfg, entry)
+    if reused_chunks:
+        log.info(
+            "Chunk     : reusing %d stored chunks + features "
+            "(skip shot detection and feature extraction)",
+            len(reused_chunks),
+        )
+
+    do_result = run_dynamic_optimizer(
+        cfg, do_cfg, chunks=reused_chunks, features_by_chunk=features_by_chunk,
+    )
     if not do_result.chunk_results:
         log.error("No chunk results produced. Check errors above.")
         return
 
+    export_config = task_config
+    if do_cfg.keyframe_frames:
+        export_config = dict(task_config)
+        export_config["source_keyframes"] = list(do_cfg.keyframe_frames)
     export_training_data(
         do_result.chunk_results, args.training_data,
-        task=task_name, task_config=task_config,
+        task=task_name, task_config=export_config,
+        min_sweep_points=1,
     )
     log.info("=== Add Training Data complete: %s ===", args.training_data)
     schedule_after_complete(args.after_complete)

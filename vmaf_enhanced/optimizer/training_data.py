@@ -14,6 +14,7 @@ TASK_CONFIG_KEYS = (
     "pipeline_version",
     "git_hash",
     "source",
+    "source_keyframes",
     "hdr_vmaf",
     "encode_config",
     "dynamic_optimizer",
@@ -64,8 +65,10 @@ def _feature_sig_equal(a: dict, b: dict) -> bool:
     return True
 
 
-def build_training_record(chunk_result, task: str = "") -> dict:
-    """Build one JSON record for a chunk; returns None if <2 valid sweep points.
+def build_training_record(chunk_result, task: str = "",
+                          min_sweep_points: int = 2) -> dict:
+    """Build one JSON record for a chunk; returns None if fewer than
+    min_sweep_points valid sweep points (2 for a standalone record).
 
     Record structure:
       task                 — task name (output directory name); lets
@@ -88,8 +91,8 @@ def build_training_record(chunk_result, task: str = "") -> dict:
                 "bitrate_kbps": round(r.bitrate_kbps, 2),
                 "vmaf":         round(r.vmaf, 4),
             })
-    if len(sweep_curve) < 2:
-        return None   # need ≥2 RD points to fit a curve
+    if len(sweep_curve) < max(1, int(min_sweep_points)):
+        return None   # need ≥2 RD points for a standalone record
 
     return {
         TASK_FIELD:             task,
@@ -313,7 +316,8 @@ def consolidate_training_records(records: list[dict]) -> list[dict]:
 
 
 def export_training_data(chunk_results: list, path: str, task: str = "",
-                         task_config: dict | None = None) -> None:
+                         task_config: dict | None = None,
+                         min_sweep_points: int = 2) -> None:
     """
     Add or update per-chunk training records for `task` in a JSONL file.
 
@@ -333,7 +337,9 @@ def export_training_data(chunk_results: list, path: str, task: str = "",
     """
     incoming = []
     for cr in sorted(chunk_results, key=lambda x: x.chunk.index):
-        rec = build_training_record(cr, task=task)
+        rec = build_training_record(
+            cr, task=task, min_sweep_points=min_sweep_points,
+        )
         if rec is not None:
             incoming.append(rec)
 
@@ -352,7 +358,8 @@ def export_training_data(chunk_results: list, path: str, task: str = "",
         if idx >= 0:
             existing[idx] = merge_training_records(existing[idx], rec)
             n_merged += 1
-        else:
+        elif len(rec.get("sweep") or []) >= 2:
+            # a standalone record still needs >=2 RD points to fit a curve
             existing.append(rec)
             n_added += 1
 

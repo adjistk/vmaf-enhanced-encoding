@@ -86,6 +86,64 @@ def _validated_chunk_boundaries(task_entry: dict, color_meta: dict) -> list[int]
     return start_frames
 
 
+def _stored_keyframes(task_entry: dict, color_meta: dict) -> list[int] | None:
+    """Return validated stored source keyframe frame indices, or None."""
+    config = task_entry.get("config")
+    if not isinstance(config, dict):
+        return None
+    raw = config.get("source_keyframes")
+    if not isinstance(raw, list) or not raw:
+        return None
+    frames: list[int] = []
+    for v in raw:
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            return None
+        frames.append(v)
+    total = int(color_meta.get("total_frames") or 0)
+    if total and max(frames) >= total:
+        return None
+    return sorted(set(frames))
+
+
+def build_chunks_from_training_entry(
+    cfg: EvalConfig,
+    do_cfg: DynamicOptimizerConfig,
+    task_entry: dict,
+) -> list:
+    """Rebuild frame-exact chunks from stored training-data boundaries.
+
+    Validates the stored geometry against the probed source (fps /
+    total_frames) and resolves encoder preroll keyframes; shot detection is
+    skipped entirely.  Requires cfg.color_meta to be populated and
+    do_cfg.chunk_dir to be set.
+    """
+    color_meta = cfg.color_meta or {}
+    stored = sorted(
+        task_entry.get("chunks") or [],
+        key=lambda r: (r.get("features") or {}).get("chunk_index", 0),
+    )
+    start_frames = _validated_chunk_boundaries(task_entry, color_meta)
+    kf_frames = _stored_keyframes(task_entry, color_meta)
+    if kf_frames is None:
+        kf_frames = get_keyframe_frames(cfg)
+    do_cfg.keyframe_frames = list(kf_frames)
+    build_do = copy.copy(do_cfg)
+    build_do.min_chunk_duration = 0.0   # boundaries come straight from training data
+    chunks = build_chunks(cfg, build_do, start_frames[1:], kf_frames)
+    if len(chunks) != len(stored):
+        raise ValueError(
+            f"built {len(chunks)} chunks but training data has {len(stored)}"
+        )
+    for chunk, entry in zip(chunks, stored):
+        frames = (entry.get("features") or {}).get("frame_count")
+        if chunk.frame_count != frames:
+            raise ValueError(
+                f"chunk {chunk.index} frame_count mismatch: built {chunk.frame_count}, "
+                f"stored {frames}"
+            )
+    return chunks
+
+
 def _process_reuse_chunk(
     chunk,
     optimal: QualityResult,
@@ -151,30 +209,13 @@ def run_reuse_training_data_controller(
     setup_run_dirs(cfg, do_cfg)
     init_run_config(cfg)
 
-    color_meta = cfg.color_meta or {}
     stored = sorted(
         task_entry.get("chunks") or [],
         key=lambda r: (r.get("features") or {}).get("chunk_index", 0),
     )
-    start_frames = _validated_chunk_boundaries(task_entry, color_meta)
-
     log.info("=== Reuse Training Data: building %d chunks from stored data ===",
              len(stored))
-    kf_frames = get_keyframe_frames(cfg)
-    build_do = copy.copy(do_cfg)
-    build_do.min_chunk_duration = 0.0   # boundaries come straight from training data
-    chunks = build_chunks(cfg, build_do, start_frames[1:], kf_frames)
-    if len(chunks) != len(stored):
-        raise ValueError(
-            f"built {len(chunks)} chunks but training data has {len(stored)}"
-        )
-    for chunk, entry in zip(chunks, stored):
-        frames = (entry.get("features") or {}).get("frame_count")
-        if chunk.frame_count != frames:
-            raise ValueError(
-                f"chunk {chunk.index} frame_count mismatch: built {chunk.frame_count}, "
-                f"stored {frames}"
-            )
+    chunks = build_chunks_from_training_entry(cfg, do_cfg, task_entry)
 
     plans: dict[int, QualityResult] = {}
     features_by_index: dict[int, dict] = {}

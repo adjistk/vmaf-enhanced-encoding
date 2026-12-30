@@ -151,6 +151,7 @@ class DynamicOptimizerConfig:
     export_training_data: bool = False  # extract per-chunk features only when training data is requested
     training_sweep_only: bool = False  # sweep + features only; skip final encode, final metrics, concat
     chunk_dir: str = ""                # populated at runtime (output_dir/chunks)
+    keyframe_frames: list = field(default_factory=list)  # populated at runtime: source keyframe frame indices
 
 
 @dataclass

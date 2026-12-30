@@ -188,11 +188,36 @@ def _post_process_thread_budget(cfg: EvalConfig, chunk_count: int) -> int:
     return max(1, cpus // max(1, concurrent))
 
 
+_REQUIRED_FEATURE_VALUES = ("si", "ti", "mean_luma", "luma_range")
+
+
+def _reusable_features(features, chunk: ChunkInfo) -> dict | None:
+    """Return stored features when they match this chunk's geometry, else None."""
+    if not isinstance(features, dict):
+        return None
+    if features.get("chunk_index") != chunk.index:
+        return None
+    if features.get("frame_count") != chunk.frame_count:
+        return None
+    for key, expected in (
+        ("start_time", chunk.start_time),
+        ("end_time", chunk.end_time),
+    ):
+        val = features.get(key)
+        if not isinstance(val, (int, float)) or abs(float(val) - expected) > 1e-3:
+            return None
+    for key in _REQUIRED_FEATURE_VALUES:
+        if features.get(key) is None:
+            return None
+    return features
+
+
 def _post_process_chunk(
     cr: ChunkOptimResult,
     cfg: EvalConfig,
     do_cfg: DynamicOptimizerConfig,
     thread_budget: int = 1,
+    features_by_chunk: dict | None = None,
 ) -> None:
     """Extract training features and measure final chunk quality.
 
@@ -207,7 +232,12 @@ def _post_process_chunk(
     # source, matching learned-controller / ladder inference; reusing the
     # approximate sweep reference would include keyframe pre-roll from the
     # previous shot and bias training features.
-    if do_cfg.export_training_data and (cr.final_encoded_path or cr.sweep_results):
+    reused_features = _reusable_features(
+        (features_by_chunk or {}).get(chunk.index), chunk
+    )
+    if reused_features is not None:
+        cr.features = dict(reused_features)
+    elif do_cfg.export_training_data and (cr.final_encoded_path or cr.sweep_results):
         try:
             cr.features = extract_shot_features(chunk, cfg)
         except Exception:
@@ -245,6 +275,8 @@ def _post_process_plan(cfg: EvalConfig, chunk_count: int) -> tuple[int, int]:
 def run_dynamic_optimizer(
     cfg: EvalConfig,
     do_cfg: DynamicOptimizerConfig,
+    chunks: list | None = None,
+    features_by_chunk: dict | None = None,
 ) -> DynamicOptimizerResult:
     """
     Netflix-style per-shot adaptive encoding pipeline.
@@ -276,7 +308,8 @@ def run_dynamic_optimizer(
             )
 
     # ── 1. Shot boundary detection ────────────────────────────────────────────
-    log.info("=== Dynamic Optimizer: Shot Detection (%s) ===", do_cfg.detector)
+    if chunks is None:
+        log.info("=== Dynamic Optimizer: Shot Detection (%s) ===", do_cfg.detector)
     # Shot detection + keyframes are resolved by the shared chunk helper.
 
     # ── 1b. Source keyframe positions (frame indices) ─────────────────────────
@@ -287,9 +320,14 @@ def run_dynamic_optimizer(
     # the logical chunk boundaries at all.
 
     # ── 2. Build chunks (frame-exact, no extraction) ──────────────────────────
-    chunks = prepare_chunks(cfg, do_cfg)
-    log.info("=== Dynamic Optimizer: %d chunks ready (parallel_jobs=%d) ===",
-             len(chunks), cfg.parallel_jobs)
+    if chunks is None:
+        chunks = prepare_chunks(cfg, do_cfg)
+        log.info("=== Dynamic Optimizer: %d chunks ready (parallel_jobs=%d) ===",
+                 len(chunks), cfg.parallel_jobs)
+    else:
+        chunks = list(chunks)
+        log.info("=== Dynamic Optimizer: reusing %d stored chunks (parallel_jobs=%d) ===",
+                 len(chunks), cfg.parallel_jobs)
 
     # ── 3. Parallel per-chunk sweep + final encode ────────────────────────────
     # Each chunk's encode sweep and VMAF measurement are independent.
@@ -330,7 +368,8 @@ def run_dynamic_optimizer(
             if cr is not None:
                 chunk_results.append(cr)
                 post_futures[post_executor.submit(
-                    _post_process_chunk, cr, cfg, do_cfg, post_budget
+                    _post_process_chunk, cr, cfg, do_cfg, post_budget,
+                    features_by_chunk,
                 )] = cr
 
         # ── 3b. Drain post-processing tasks (pool closes after these finish) ──

@@ -320,6 +320,7 @@ def prepare_chunks(cfg: EvalConfig, do_cfg: DynamicOptimizerConfig) -> list:
     else:
         boundaries = detect_boundaries_ffmpeg(cfg, do_cfg)
     kf_frames = get_keyframe_frames(cfg)
+    do_cfg.keyframe_frames = list(kf_frames)
     if not kf_frames:
         log.warning(
             "Could not read source keyframes; preroll windows will start at boundary."

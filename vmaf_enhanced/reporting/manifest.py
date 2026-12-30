@@ -172,6 +172,11 @@ def build_run_manifest(
         "mode":              mode,
         "command_line":      " ".join(sys.argv),
         "source":            source_info,
+        "source_keyframes":  (
+            list(do_cfg.keyframe_frames)
+            if do_cfg is not None and getattr(do_cfg, "keyframe_frames", None)
+            else None
+        ),
         "hdr_vmaf":          hdr_decision,
         "encode_config":     encode_cfg,
         "dynamic_optimizer": do_params,
