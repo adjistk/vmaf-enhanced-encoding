@@ -10,15 +10,15 @@ results/
 ladder_output/
 graphs/
 out/
-# Ignore task/intermediate output contents under output/,
-# but allow training data and model files directly under output/ (see below)
-output/*
 
 # Training data (large, generated)
 records.jsonl
 records_test.jsonl
 *.jsonl
 
+# Ignore task/intermediate output contents under output/,
+# but allow training data and model files directly under output/ (see below)
+output/*
 # Track training data and model files directly under output/
 !output/*.jsonl
 !output/*.json

@@ -94,6 +94,27 @@ class ReuseSelectionTest(unittest.TestCase):
             self.assertEqual(chunks[1].sweep_ref_start_frame, 150)
             self.assertEqual(chunks[1].context_start_frame, 0)
 
+    def test_build_chunks_reuses_trailing_keyframe_at_total_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = _entry_with_two_chunks()
+            entry["config"] = {"source_keyframes": [0, 150, 300]}
+            cfg = EvalConfig(
+                reference=os.path.join(tmp, "src.mp4"),
+                output_dir=os.path.join(tmp, "out"),
+                ffmpeg_path="ffmpeg",
+            )
+            cfg.color_meta = {"fps": 30.0, "total_frames": 300}
+            do_cfg = DynamicOptimizerConfig(
+                vmaf_target=95.0,
+                chunk_dir=os.path.join(tmp, "out", "chunks"),
+                encoder_context_duration=2.0,
+            )
+            os.makedirs(do_cfg.chunk_dir, exist_ok=True)
+            with mock.patch.object(reuse, "get_keyframe_frames") as probe:
+                reuse.build_chunks_from_training_entry(cfg, do_cfg, entry)
+            probe.assert_not_called()
+            self.assertEqual(do_cfg.keyframe_frames, [0, 150, 300])
+
     def test_build_chunks_probes_keyframes_when_not_stored(self):
         with tempfile.TemporaryDirectory() as tmp:
             entry = _entry_with_two_chunks()

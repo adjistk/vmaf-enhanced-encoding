@@ -100,7 +100,9 @@ def _stored_keyframes(task_entry: dict, color_meta: dict) -> list[int] | None:
             return None
         frames.append(v)
     total = int(color_meta.get("total_frames") or 0)
-    if total and max(frames) >= total:
+    # 最后一个关键帧时间戳换算帧号后可能向上取整到 total_frames（例如末帧落在
+    # 180.033s × 30fps ≈ 5401），这是合法的；超过 total_frames 才视为无效数据。
+    if total and max(frames) > total:
         return None
     return sorted(set(frames))
 
