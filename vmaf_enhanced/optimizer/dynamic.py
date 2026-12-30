@@ -137,7 +137,7 @@ def _process_chunk(
     candidates = None
     if auto_quality:
         candidates = resolve_crf_candidates(
-            cfg.crfs, getattr(do_cfg, "crf_range", (10, 44))
+            cfg.crfs, getattr(do_cfg, "crf_range", (10, 46))
         )
         if not candidates:
             log.warning("[Chunk %04d] No CRF candidates for auto quality search.", chunk.index)

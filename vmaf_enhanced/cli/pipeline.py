@@ -13,7 +13,7 @@ from ..ffmpeg.binaries import resolve_ffmpeg_path, resolve_ffprobe_path
 from ..ffmpeg.resources import default_hw_encoder_jobs
 from ..optimizer.dynamic import run_dynamic_optimizer
 from ..optimizer.learned import run_learned_controller
-from ..optimizer.model import HAS_NUMPY, RDCurveModel
+from ..optimizer.model import HAS_NUMPY, RDCurveModel, tail_gap_field
 from ..optimizer.pipeline import run_pipeline
 from ..optimizer.training_data import (
     export_training_data,
@@ -100,9 +100,13 @@ def _validate_auto_args(args) -> bool:
         if args.no_vmaf:
             log.error("--auto-quality requires VMAF (cannot be used with --no-vmaf)")
             return False
-        if not args.dynamic_optimizer and not args.reuse_training_data:
-            log.error("--auto-quality is only supported with --dynamic-optimizer "
-                      "or --reuse-training-data")
+        if (not args.dynamic_optimizer and not args.reuse_training_data
+                and not args.model_path):
+            log.error("--auto-quality is only supported with --dynamic-optimizer, "
+                      "--reuse-training-data or --model-path")
+            return False
+        if args.model_path and args.bit_budget_kbps > 0:
+            log.error("--auto-quality cannot be combined with --bit-budget-kbps")
             return False
         if args.dynamic_optimizer and args.optimize_mode == "bitrate":
             log.error("--auto-quality only supports --optimize-mode crf")
@@ -282,7 +286,8 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                     help="逐 chunk 自动质量判定: 用逐帧 VMAF 低分位(默认 P1>=95)作为下限, "
                          "达不到时按 VMAF(CRF) 均值曲线的饱和拐点停止; 配合 "
                          "--dynamic-optimizer 时自动做自适应 CRF 搜索, 配合 "
-                         "--reuse-training-data 时用存量逐帧分位统计自动选档。")
+                         "--reuse-training-data 时用存量逐帧分位统计自动选档, 配合 "
+                         "--model-path 时用模型预测尾帧差值得到有效目标后预测 CRF。")
     do.add_argument("--tail-percentile", type=float, default=1.0,
                     choices=[0.0, 1.0, 5.0],
                     help="自动判定使用的逐帧 VMAF 分位口径 (0=最低帧, 1=P1, 5=P5; 默认 1.0)")
@@ -290,8 +295,8 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                     help="自动判定的分位下限, 选中最低码率满足该下限的 CRF (默认 95.0)")
     do.add_argument("--plateau-slope", type=float, default=0.05,
                     help="分位下限不可达时的饱和拐点阈值: 均值 VMAF 每 1 CRF 增益低于该值即停止 (默认 0.05)")
-    do.add_argument("--crf-range", nargs=2, type=int, default=[10, 44], metavar=("LO", "HI"),
-                    help="自适应搜索的 CRF 闭区间 (默认 10 44); 显式 --crfs 优先")
+    do.add_argument("--crf-range", nargs=2, type=int, default=[10, 46], metavar=("LO", "HI"),
+                    help="自适应搜索的 CRF 闭区间 (默认 10 46); 显式 --crfs 优先")
     do.add_argument("--crf-search", default=None, choices=["adaptive", "full"],
                     help="动态优化 CRF 搜索模式: adaptive=粗探+二分, full=全量扫描。"
                          "默认: --auto-quality 时 adaptive, 否则 full")
@@ -517,6 +522,21 @@ def main(argv=None):
             log.info("VMAF target   : %.1f (per-chunk CRF prediction)", do_cfg.vmaf_target)
 
         model = RDCurveModel.load(args.model_path)
+        if do_cfg.auto_quality:
+            gap_field = tail_gap_field(do_cfg.tail_percentile)
+            if not model.has_tail_gap(do_cfg.tail_percentile):
+                log.error(
+                    "--auto-quality with --model-path requires '%s' tail-gap weights "
+                    "in %s. Re-train the model from training data containing per-frame "
+                    "percentile stats (vmaf_p1/vmaf_p5/vmaf_min).",
+                    gap_field, args.model_path,
+                )
+                return
+            log.info(
+                "Auto quality  : %s >= %.1f  (predicted tail gap → effective target)",
+                "P%g" % do_cfg.tail_percentile if do_cfg.tail_percentile else "min",
+                do_cfg.tail_min_vmaf,
+            )
         budget = args.bit_budget_kbps if args.bit_budget_kbps > 0 else None
         do_result = run_learned_controller(cfg, do_cfg, model, budget_kbps=budget)
 

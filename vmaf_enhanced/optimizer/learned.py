@@ -26,7 +26,7 @@ from .common import (
     init_run_config,
     setup_run_dirs,
 )
-from .model import DEFAULT_CRF, RDCurveModel
+from .model import DEFAULT_CRF, RDCurveModel, tail_gap_field
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +38,7 @@ def _process_learned_chunk(
     model: "RDCurveModel",
     cfg: EvalConfig,
     do_cfg: DynamicOptimizerConfig,
+    effective_target: Optional[float] = None,
 ) -> ChunkOptimResult:
     """Encode one chunk at its predicted CRF and measure frame-exact quality."""
     pred_vmaf = model.predict_vmaf(feats, crf_val)
@@ -46,6 +47,7 @@ def _process_learned_chunk(
         label=f"crf{crf_val}",
         bitrate_kbps=model.predict_rate_kbps(feats, crf_val) or 0.0,
         crf=crf_val,
+        vmaf=effective_target,
     )
 
     log.info(
@@ -171,7 +173,15 @@ def run_learned_controller(
         )
 
     # ── 4. CRF assignment: budget allocator or per-chunk VMAF-target ──────────
+    auto_quality = bool(getattr(do_cfg, "auto_quality", False))
+    tail_percentile = float(getattr(do_cfg, "tail_percentile", 1.0))
+    effective_targets: dict[int, Optional[float]] = {}
     if budget_kbps is not None:
+        if auto_quality:
+            raise ValueError(
+                "--auto-quality cannot be combined with budget allocation "
+                "(--bit-budget-kbps)"
+            )
         log.info("=== Title Budget Allocator: target %.0f kbps ===", budget_kbps)
         allocator = TitleBudgetAllocator()
         crf_assignments = allocator.allocate(
@@ -180,14 +190,44 @@ def run_learned_controller(
     else:
         fallback_crf = cfg.crfs[0] if cfg.crfs else DEFAULT_CRF
         crf_assignments = {}
+        crf_range = (
+            tuple(getattr(do_cfg, "crf_range", (12, 45)))
+            if auto_quality else (12, 45)
+        )
+        tail_label = (
+            "min" if abs(tail_percentile) < 1e-9 else "P%g" % tail_percentile
+        )
         for chunk, feats in zip(chunks, chunk_features):
-            predicted = model.predict_crf(feats, do_cfg.vmaf_target)
+            target = do_cfg.vmaf_target
+            effective_target = None
+            if auto_quality:
+                effective_target = model.predict_effective_target(
+                    feats, do_cfg.tail_min_vmaf, tail_percentile
+                )
+                if effective_target is None:
+                    raise ValueError(
+                        "Model lacks tail-gap weights for %s; re-train the model "
+                        "with training data containing per-frame percentile stats."
+                        % tail_gap_field(tail_percentile)
+                    )
+                target = effective_target
+            predicted = model.predict_crf(feats, target, crf_range=crf_range)
             crf_val = predicted if predicted is not None else fallback_crf
             crf_assignments[chunk.index] = crf_val
-            log.info(
-                "  [Chunk %04d] Predicted CRF %d  (target VMAF %.1f)",
-                chunk.index, crf_val, do_cfg.vmaf_target,
-            )
+            effective_targets[chunk.index] = effective_target
+            if auto_quality:
+                gap = effective_target - float(do_cfg.tail_min_vmaf)
+                log.info(
+                    "  [Chunk %04d] Tail gap %.2f (%s floor %.1f) → effective "
+                    "target %.2f → predicted CRF %d",
+                    chunk.index, gap, tail_label, do_cfg.tail_min_vmaf,
+                    effective_target, crf_val,
+                )
+            else:
+                log.info(
+                    "  [Chunk %04d] Predicted CRF %d  (target VMAF %.1f)",
+                    chunk.index, crf_val, do_cfg.vmaf_target,
+                )
 
     # ── 5. One encode per chunk at the predicted CRF ──────────────────────────
     chunk_results: list[ChunkOptimResult] = []
@@ -201,6 +241,7 @@ def run_learned_controller(
                 model,
                 cfg,
                 do_cfg,
+                effective_target=effective_targets.get(chunk.index),
             ): chunk
             for chunk, feats in zip(chunks, chunk_features)
         }

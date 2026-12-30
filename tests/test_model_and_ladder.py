@@ -17,6 +17,18 @@ from vmaf_enhanced.ladder.surface import (
 from vmaf_enhanced.ladder.manifests import codec_string, video_range_label
 
 
+def _make_records_with_tail(n=10):
+    records = _make_records(n)
+    for rec in records:
+        si = rec["features"]["si"]
+        for s in rec["sweep"]:
+            gap = 1.0 + 0.02 * si + 0.05 * s["crf"]
+            s["vmaf_p1"] = s["vmaf"] - gap
+            s["vmaf_p5"] = s["vmaf"] - gap * 0.5
+            s["vmaf_min"] = s["vmaf"] - gap * 1.5
+    return records
+
+
 def _make_records(n=10):
     records = []
     for i in range(n):
@@ -74,6 +86,87 @@ class RDModelTest(unittest.TestCase):
             self.assertAlmostEqual(
                 loaded.predict_rate_kbps(feats, 23), rate, places=6
             )
+
+    def test_tail_gap_fit_predict_save_load(self):
+        model = RDCurveModel()
+        model.fit(_make_records_with_tail())
+        self.assertTrue(model.has_tail_gap(1.0))
+        self.assertTrue(model.has_tail_gap(5.0))
+        self.assertTrue(model.has_tail_gap(0.0))
+
+        feats = _make_records_with_tail(6)[5]["features"]
+        si = feats["si"]
+        expected_gap = 1.0 + 0.02 * si + 0.05 * 23.0
+        gap = model.predict_tail_gap(feats, 1.0)
+        self.assertIsNotNone(gap)
+        self.assertAlmostEqual(gap, expected_gap, places=4)
+        self.assertAlmostEqual(
+            model.predict_tail_gap(feats, 5.0), expected_gap * 0.5, places=4
+        )
+        self.assertAlmostEqual(
+            model.predict_tail_gap(feats, 0.0), expected_gap * 1.5, places=4
+        )
+
+        effective = model.predict_effective_target(feats, 95.0, 1.0)
+        self.assertAlmostEqual(effective, 95.0 + expected_gap, places=4)
+        crf_auto = model.predict_crf(feats, effective, crf_range=(10, 44))
+        crf_fixed = model.predict_crf(feats, 95.0, crf_range=(10, 44))
+        self.assertIsInstance(crf_auto, int)
+        self.assertLessEqual(crf_auto, crf_fixed)
+
+        # effective target is capped at 100
+        self.assertAlmostEqual(
+            model.predict_effective_target(feats, 99.0, 1.0), 100.0, places=6
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "model.json"
+            model.save(str(path))
+            import json
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["version"], 3)
+            self.assertIn("vmaf_p1", saved["tail_gap_weights"])
+            loaded = RDCurveModel.load(str(path))
+            self.assertTrue(loaded.has_tail_gap(1.0))
+            self.assertAlmostEqual(loaded.predict_tail_gap(feats, 1.0), gap, places=6)
+            self.assertAlmostEqual(
+                loaded.predict_effective_target(feats, 95.0, 1.0), effective, places=6
+            )
+
+    def test_predict_crf_unreachable_target_returns_lowest_crf(self):
+        model = RDCurveModel()
+        model._weights = {
+            "a": [0.0, 0.0, 0.0, 0.0, 0.0, 100.0],
+            "b": [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "e": [0.0, 0.0, 0.0, 0.0, 0.0, -0.02],
+            "c": [0.0, 0.0, 0.0, 0.0, 0.0, 5.0],
+            "d": [0.0, 0.0, 0.0, 0.0, 0.0, -0.1],
+        }
+        feats = {"si": 1, "ti": 1, "mean_luma": 1, "luma_range": 1, "duration": 1}
+        # Curve max is 112.5 (at CRF 25); target 120 is unreachable and the
+        # quadratic has no real roots → must pick the best-quality end (lo).
+        self.assertEqual(model.predict_crf(feats, 120.0, crf_range=(10, 44)), 10)
+
+    def test_model_without_tail_stats_has_no_gap_weights(self):
+        model = RDCurveModel()
+        model.fit(_make_records())
+        self.assertFalse(model.has_tail_gap(1.0))
+        feats = _make_records(1)[0]["features"]
+        self.assertIsNone(model.predict_tail_gap(feats, 1.0))
+        self.assertIsNone(model.predict_effective_target(feats, 95.0, 1.0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "model_v2.json"
+            import json
+            path.write_text(json.dumps({
+                "version": 2,
+                "feature_keys": model.FEATURE_KEYS,
+                "weights": model._weights,
+                "training_count": model._training_count,
+            }))
+            loaded = RDCurveModel.load(str(path))
+            self.assertFalse(loaded.has_tail_gap(1.0))
+            self.assertIsNone(loaded.predict_tail_gap(feats, 1.0))
 
     def test_budget_allocator_returns_crf_per_chunk(self):
         model = RDCurveModel()

@@ -84,7 +84,7 @@ def run_reuse_training_data(args, ffmpeg_path: str, ffprobe_path: str) -> None:
     do_cfg.tail_percentile = float(getattr(args, "tail_percentile", 1.0))
     do_cfg.tail_min_vmaf = float(getattr(args, "tail_min_vmaf", 95.0))
     do_cfg.plateau_slope = float(getattr(args, "plateau_slope", 0.05))
-    do_cfg.crf_range = tuple(getattr(args, "crf_range", [10, 44]))
+    do_cfg.crf_range = tuple(getattr(args, "crf_range", [10, 46]))
     do_cfg.crf_search = "full"
     do_cfg.training_anchor_step = int(getattr(args, "training_anchor_step", 6))
     cfg.copy_audio = bool(args.copy_audio)

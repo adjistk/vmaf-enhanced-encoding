@@ -19,6 +19,22 @@ log = logging.getLogger(__name__)
 # Standard FFmpeg default CRF (used as a last-resort fallback in learned controller)
 DEFAULT_CRF = 23
 
+# Sweep fields written by training-data export for per-frame tail percentiles.
+TAIL_GAP_FIELDS = ("vmaf_p1", "vmaf_p5", "vmaf_min")
+# Tail gap (mean VMAF - percentile) is trained from sweep points in the
+# high-quality operating region; falls back to all sweep points if none qualify.
+TAIL_GAP_OPERATING_VMAF = 90.0
+
+
+def tail_gap_field(tail_percentile: float) -> str:
+    """Map --tail-percentile choice (0=P0/min, 1=P1, 5=P5) to sweep field."""
+    p = float(tail_percentile)
+    if abs(p) < 1e-9:
+        return "vmaf_min"
+    if abs(p - 5.0) < 1e-9:
+        return "vmaf_p5"
+    return "vmaf_p1"
+
 class RDCurveModel:
     """
     Lightweight Rate-Distortion curve model for per-shot CRF prediction.
@@ -47,6 +63,10 @@ class RDCurveModel:
         # Regression weights for each RD curve parameter: {param: [w_f0, w_f1, …, bias]}
         self._weights: dict[str, list] = {}
         self._training_count: int = 0
+        # Regression weights for tail gap (mean VMAF - percentile) per field:
+        # {sweep_field: [w_f0, w_f1, …, bias]} — used by --model-path --auto-quality.
+        self._tail_gap_weights: dict[str, list] = {}
+        self._tail_gap_training_count: dict[str, int] = {}
 
     # ── Training ──────────────────────────────────────────────────────────────
 
@@ -84,6 +104,7 @@ class RDCurveModel:
         training_records = consolidate_training_records(training_records)
 
         per_chunk: list[dict] = []
+        gap_rows: dict[str, list] = {f: [] for f in TAIL_GAP_FIELDS}
         for rec in training_records:
             feats = rec.get("features", {})
             sweep = rec.get("sweep", [])
@@ -122,6 +143,22 @@ class RDCurveModel:
 
             per_chunk.append({"fv": fv, "a": a_v, "b": b_v, "e": e_v, "c": c_r, "d": d_r})
 
+            # Per-chunk tail gap (mean VMAF - P1/P5/min) from available sweep points.
+            # Prefer high-quality operating points (mean >= 90) because auto-quality
+            # targets near-transparent quality; fall back to all points otherwise.
+            for field in TAIL_GAP_FIELDS:
+                pairs = [
+                    (float(s["vmaf"]), float(s[field]))
+                    for s in sweep
+                    if s.get("vmaf") is not None and s.get(field) is not None
+                ]
+                if not pairs:
+                    continue
+                operating = [v - tail for v, tail in pairs
+                             if v >= TAIL_GAP_OPERATING_VMAF]
+                gaps = operating if operating else [v - tail for v, tail in pairs]
+                gap_rows[field].append((fv, max(0.0, sum(gaps) / len(gaps))))
+
         if not per_chunk:
             raise ValueError(
                 "No valid training records (each chunk needs ≥2 CRF sweep points "
@@ -136,12 +173,32 @@ class RDCurveModel:
             w, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
             self._weights[param] = w.tolist()
 
+        # Level-2 tail-gap models: features -> (mean VMAF - P1/P5/min).
+        self._tail_gap_weights = {}
+        self._tail_gap_training_count = {}
+        for field, rows in gap_rows.items():
+            if not rows:
+                continue
+            Xg = np.array([r[0] for r in rows])
+            yg = np.array([r[1] for r in rows])
+            w, _, _, _ = np.linalg.lstsq(Xg, yg, rcond=None)
+            self._tail_gap_weights[field] = w.tolist()
+            self._tail_gap_training_count[field] = len(rows)
+
         quad_count = sum(1 for p in per_chunk if abs(p["e"]) > 1e-8)
         self._training_count = len(per_chunk)
         log.info(
-            "RDCurveModel fitted: %d chunks  quadratic=%d  features=%s",
-            self._training_count, quad_count, self.FEATURE_KEYS,
+            "RDCurveModel fitted: %d chunks  quadratic=%d  tail_gap=%s  features=%s",
+            self._training_count, quad_count, self._tail_gap_training_count or "none",
+            self.FEATURE_KEYS,
         )
+        if not self._tail_gap_weights:
+            log.warning(
+                "No per-frame percentile fields (vmaf_p1/vmaf_p5/vmaf_min) in "
+                "training data; tail-gap model not trained. --model-path with "
+                "--auto-quality requires retraining after exporting/re-sweeping "
+                "those fields."
+            )
 
     # ── Inference ─────────────────────────────────────────────────────────────
 
@@ -229,8 +286,11 @@ class RDCurveModel:
         disc = b * b - 4.0 * e * (a - vmaf_target)
         if not _math.isfinite(disc) or disc < 0:
             # No real root — curve never crosses vmaf_target in the reals.
-            # Clamp to the end of the range that maximises predicted quality.
-            return lo if self.predict_vmaf(features, lo) >= vmaf_target else hi
+            # If even the best endpoint (lo, highest quality) is below target,
+            # the target is unreachable → pick lo. Otherwise target is below
+            # the curve's whole range → pick hi (cheapest, already above target).
+            best_vmaf = self.predict_vmaf(features, lo)
+            return lo if best_vmaf is not None and best_vmaf < vmaf_target else hi
 
         sqrt_disc = _math.sqrt(disc)
         root1 = (-b + sqrt_disc) / (2.0 * e)
@@ -247,15 +307,55 @@ class RDCurveModel:
         raw = min(roots, key=_score)
         return int(round(max(lo, min(hi, raw))))
 
+    # ── Auto-quality tail-gap prediction ──────────────────────────────────────
+
+    def has_tail_gap(self, tail_percentile: float = 1.0) -> bool:
+        """Whether this model has tail-gap weights for the requested percentile."""
+        return bool(self._tail_gap_weights.get(tail_gap_field(tail_percentile)))
+
+    def predict_tail_gap(
+        self, features: dict, tail_percentile: float = 1.0,
+    ) -> Optional[float]:
+        """Predict per-chunk tail gap = mean VMAF - selected frame percentile.
+
+        Returns None if the model has no weights for this percentile or the
+        feature vector is incomplete. The prediction is clamped to [0, 100].
+        """
+        field = tail_gap_field(tail_percentile)
+        w = self._tail_gap_weights.get(field)
+        if not w or not HAS_NUMPY:
+            return None
+        fv = self._feature_vector(features)
+        if fv is None:
+            return None
+        gap = float(np.dot(np.array(w), np.array(fv)))
+        if not math.isfinite(gap):
+            return None
+        return max(0.0, min(100.0, gap))
+
+    def predict_effective_target(
+        self,
+        features: dict,
+        tail_min_vmaf: float,
+        tail_percentile: float = 1.0,
+    ) -> Optional[float]:
+        """effective target = tail_min_vmaf + predicted tail gap (capped to 100)."""
+        gap = self.predict_tail_gap(features, tail_percentile)
+        if gap is None:
+            return None
+        return max(0.0, min(100.0, float(tail_min_vmaf) + gap))
+
     # ── Persistence ───────────────────────────────────────────────────────────
 
     def save(self, path: str) -> None:
-        """Serialise model weights to a JSON file (format version 2)."""
+        """Serialise model weights to a JSON file (format version 3)."""
         data = {
-            "version":        2,   # v2 adds 'e' quadratic VMAF weight; v1 had a,b,c,d only
+            "version":        3,   # v3 adds tail-gap weights (mean VMAF - P1/P5/min)
             "feature_keys":   self.FEATURE_KEYS,
             "weights":        self._weights,
             "training_count": self._training_count,
+            "tail_gap_weights":       self._tail_gap_weights,
+            "tail_gap_training_count": self._tail_gap_training_count,
         }
         with open(path, "w") as f:
             json.dump(data, f, indent=2)
@@ -265,9 +365,9 @@ class RDCurveModel:
     def load(cls, path: str) -> "RDCurveModel":
         """Deserialise model from a JSON file produced by save().
 
-        Backward-compatible: version-1 files (no 'e' weight key) load without
-        error.  predict_vmaf / predict_crf use p.get('e', 0.0) so they
-        automatically fall back to linear VMAF prediction for v1 models.
+        Backward-compatible: version-1 files (no 'e' weight key) and version-2
+        files (no tail_gap_weights) load without error. predict_vmaf/predict_crf
+        fall back to linear for v1, and has_tail_gap() returns False for v1/v2.
         """
         with open(path) as f:
             data = json.load(f)
@@ -280,15 +380,23 @@ class RDCurveModel:
         m = cls()
         m._weights        = data["weights"]
         m._training_count = data.get("training_count", 0)
+        m._tail_gap_weights = dict(data.get("tail_gap_weights") or {})
+        m._tail_gap_training_count = dict(data.get("tail_gap_training_count") or {})
         file_ver          = data.get("version", 1)
         log.info(
-            "RDCurveModel loaded: %s  version=%d  trained on %d chunks",
-            path, file_ver, m._training_count,
+            "RDCurveModel loaded: %s  version=%d  trained on %d chunks  tail_gap=%s",
+            path, file_ver, m._training_count, m._tail_gap_training_count or "none",
         )
         if file_ver < 2:
             log.warning(
                 "Model file is version %d (pre-quadratic). Predictions will use "
                 "linear VMAF(CRF) only. Re-train with current code for quadratic accuracy.",
+                file_ver,
+            )
+        elif file_ver < 3:
+            log.warning(
+                "Model file is version %d (no tail-gap weights). --model-path with "
+                "--auto-quality requires retraining with exported per-frame percentile stats.",
                 file_ver,
             )
         return m

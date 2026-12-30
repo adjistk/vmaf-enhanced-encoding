@@ -198,7 +198,7 @@ class CliParserTest(unittest.TestCase):
         self.assertEqual(args.tail_percentile, 1.0)
         self.assertEqual(args.tail_min_vmaf, 95.0)
         self.assertEqual(args.plateau_slope, 0.05)
-        self.assertEqual(args.crf_range, [10, 44])
+        self.assertEqual(args.crf_range, [10, 46])
         self.assertIsNone(args.crf_search)
         self.assertEqual(args.training_anchor_step, 6)
         self.assertFalse(args.resweep)
@@ -262,6 +262,16 @@ class CliParserTest(unittest.TestCase):
             "--auto-quality",
         ])
         self.assertTrue(pipeline._validate_auto_args(reuse_ok))
+        model_ok = parse([
+            "input.mp4", "--model-path", "model.json", "--auto-quality",
+            "--tail-min-vmaf", "96", "--tail-percentile", "5",
+        ])
+        self.assertTrue(pipeline._validate_auto_args(model_ok))
+        model_bad_budget = parse([
+            "input.mp4", "--model-path", "model.json", "--auto-quality",
+            "--bit-budget-kbps", "2000",
+        ])
+        self.assertFalse(pipeline._validate_auto_args(model_bad_budget))
 
     def test_plot_rd_defaults(self):
         args = plot_rd.build_parser().parse_args(["results.csv"])

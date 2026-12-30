@@ -131,7 +131,7 @@ def build_run_manifest(
             "tail_percentile":        float(getattr(do_cfg, "tail_percentile", 1.0)),
             "tail_min_vmaf":          float(getattr(do_cfg, "tail_min_vmaf", 95.0)),
             "plateau_slope":          float(getattr(do_cfg, "plateau_slope", 0.05)),
-            "crf_range":              list(getattr(do_cfg, "crf_range", (10, 44))),
+            "crf_range":              list(getattr(do_cfg, "crf_range", (10, 46))),
             "crf_search":             getattr(do_cfg, "crf_search", "none"),
             "training_anchor_step":   int(getattr(do_cfg, "training_anchor_step", 6)),
         }

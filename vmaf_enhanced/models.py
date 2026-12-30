@@ -154,7 +154,7 @@ class DynamicOptimizerConfig:
     tail_min_vmaf: float = 95.0        # floor for the selected percentile
     plateau_slope: float = 0.05        # mean-VMAF gain per CRF saturation threshold
     crf_search: str = "none"           # "adaptive" / "full" (resolved at runtime)
-    crf_range: tuple = (10, 44)        # inclusive CRF candidate range for auto search
+    crf_range: tuple = (10, 46)        # inclusive CRF candidate range for auto search
     training_anchor_step: int = 6      # anchor CRF spacing for auto-quality + training export
     optimize_mode: str = "crf"         # "crf" or "bitrate"
     detector: str = "ffmpeg"           # "ffmpeg" or "pyscenedetect"
