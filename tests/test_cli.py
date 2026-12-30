@@ -7,6 +7,7 @@ import unittest
 
 from vmaf_enhanced.cli import ladder, pipeline, plot_rd
 from vmaf_enhanced.ffmpeg.resources import default_hw_encoder_jobs
+from vmaf_enhanced.utils.power import build_power_command, schedule_after_complete
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -71,6 +72,44 @@ class CliParserTest(unittest.TestCase):
             "src.mp4", "--model", "model.json", "--decode-accel", "cpu",
         ])
         self.assertEqual(ladders.decode_accel, "cpu")
+
+    def test_after_complete_flag(self):
+        args = pipeline.build_parser().parse_args(["input.mp4"])
+        self.assertEqual(args.after_complete, "none")
+        for action in ("shutdown", "sleep"):
+            args = pipeline.build_parser().parse_args([
+                "input.mp4", "--after-complete", action,
+            ])
+            self.assertEqual(args.after_complete, action)
+        ladders = ladder.build_parser().parse_args([
+            "src.mp4", "--model", "model.json", "--after-complete", "sleep",
+        ])
+        self.assertEqual(ladders.after_complete, "sleep")
+        with self.assertRaises(SystemExit):
+            pipeline.build_parser().parse_args([
+                "input.mp4", "--after-complete", "reboot",
+            ])
+
+    def test_power_commands(self):
+        self.assertEqual(
+            build_power_command("shutdown", 60, system="Windows"),
+            ["shutdown", "/s", "/t", "60"],
+        )
+        sleep_cmd = build_power_command("sleep", 60, system="Windows")
+        self.assertEqual(sleep_cmd[0], "powershell")
+        self.assertIn("Start-Sleep -Seconds 60", " ".join(sleep_cmd))
+        self.assertIn("SetSuspendState", " ".join(sleep_cmd))
+        self.assertEqual(
+            build_power_command("sleep", 60, system="Linux"),
+            ["sh", "-c", "sleep 60 && systemctl suspend"],
+        )
+        self.assertEqual(
+            build_power_command("shutdown", 60, system="Linux"),
+            ["sh", "-c", "sleep 60 && shutdown -h now"],
+        )
+        with self.assertRaises(ValueError):
+            build_power_command("reboot", 60, system="Linux")
+        self.assertIsNone(schedule_after_complete("none"))
 
     def test_plot_rd_defaults(self):
         args = plot_rd.build_parser().parse_args(["results.csv"])

@@ -23,6 +23,7 @@ from ..reporting.csv_export import (
 from ..reporting.manifest import write_run_manifest
 from ..reporting.plots import plot_rd_curves, plot_temporal
 from ..source.validation import validate_source
+from ..utils.power import AFTER_COMPLETE_CHOICES, schedule_after_complete
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +105,9 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                         "optimizer / learned controller final output.")
     p.add_argument("--linear-scale", action="store_true",
                    help="Use linear x-axis instead of log scale for RD curves")
+    p.add_argument("--after-complete", default="none", choices=list(AFTER_COMPLETE_CHOICES),
+                   help="Action to perform 60 seconds after the task finishes successfully: "
+                        "none, shutdown, or sleep.")
     p.add_argument("--threads", type=int, default=0,
                    help="Number of encoder threads (0=auto)")
     p.add_argument("--hw-accel", default="none",
@@ -257,6 +261,7 @@ def main(argv=None):
             return
         model.save(args.train_model)
         log.info("=== Model saved → %s ===", args.train_model)
+        schedule_after_complete(args.after_complete)
         return
 
     try:
@@ -339,6 +344,7 @@ def main(argv=None):
             log.info("Final video     : %s", do_result.final_video_path)
         log.info("Per-chunk CSV   : %s", chunk_csv)
         log.info("Prediction acc. : %s", accuracy_csv)
+        schedule_after_complete(args.after_complete)
         return
 
     # ── Dynamic Optimizer mode (oracle — full CRF sweep) ──────────────────────
@@ -383,6 +389,7 @@ def main(argv=None):
         log.info("Per-chunk CSV: %s", chunk_csv)
         if args.export_training_data:
             log.info("Training data: %s", args.export_training_data)
+        schedule_after_complete(args.after_complete)
         return
 
     # ── Standard pipeline mode ────────────────────────────────────────────────
@@ -416,3 +423,4 @@ def main(argv=None):
     plot_temporal(results, graphs_dir, title_prefix=title)
 
     log.info("=== Done. Outputs in %s ===", cfg.output_dir)
+    schedule_after_complete(args.after_complete)

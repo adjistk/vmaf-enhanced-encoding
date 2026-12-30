@@ -14,6 +14,7 @@ from ..ladder.models import DEFAULT_RESOLUTIONS, DEFAULT_VMAF_TARGETS
 from ..ladder.packaging import encode_ladder_renditions
 from ..ladder.surface import HAS_NUMPY
 from ..optimizer.model import RDCurveModel
+from ..utils.power import AFTER_COMPLETE_CHOICES, schedule_after_complete
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +73,9 @@ def build_parser(prog=None) -> argparse.ArgumentParser:
                         "(default 1; VideoToolbox can experiment with 2)")
     p.add_argument("--vmaf-cuda-jobs", type=int, default=1, metavar="N",
                    help="Max concurrent libvmaf_cuda measurement processes (default 1)")
+    p.add_argument("--after-complete", default="none", choices=list(AFTER_COMPLETE_CHOICES),
+                   help="Action to perform 60 seconds after the task finishes successfully: "
+                        "none, shutdown, or sleep.")
 
     return p
 
@@ -129,3 +133,4 @@ def main(argv=None):
     if args.encode:
         log.info("--encode flag set — encoding all renditions with multi-lane parallel encoder...")
         encode_ladder_renditions(result, args.output_dir, args)
+    schedule_after_complete(args.after_complete)
