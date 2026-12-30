@@ -246,8 +246,14 @@ def encode_chunk_final(
         "-c", "copy",
         "-frames:v", str(chunk.frame_count),
         "-avoid_negative_ts", "make_zero",
-        out_path,
     ]
+    # Match the no-preroll path's timescale (fps_num).  Without this the MP4
+    # muxer falls back to its default (15360 for 60fps), leaving chunks with
+    # different time_bases; the concat demuxer requires identical timebases
+    # and otherwise emits 256x-stretched timestamps that players cannot seek.
+    if fps_num > 0 and out_path.lower().endswith(".mp4"):
+        trim_cmd += ["-video_track_timescale", str(fps_num)]
+    trim_cmd.append(out_path)
     result2 = subprocess.run(trim_cmd, capture_output=True, text=True)
     safe_remove(temp_path)
 
